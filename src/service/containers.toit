@@ -3,6 +3,7 @@
 import gpio
 import io
 import log
+import monitor
 import uuid show Uuid
 
 import system.containers
@@ -235,6 +236,10 @@ class ContainerJob extends Job:
   // The key of the ID in the $description.
   static KEY-ID ::= "id"
 
+  // The time we wait before we try again to start a container that failed to
+  // start. The typical reason is a lack of memory.
+  static START-RETRY-DELAY ::= Duration --s=30
+
   pin-trigger-manager_/PinTriggerManager
   logger_/log.Logger
 
@@ -251,6 +256,10 @@ class ContainerJob extends Job:
   // The triggers that are currently active/armed. They might differ from the
   // default triggers if the user called `set-override-triggers`.
   triggers-armed_/Triggers := ?
+
+  // Starting a container takes a while. The mutex makes sure that a container
+  // that is about to start is also stopped.
+  start-stop-mutex_/monitor.Mutex ::= monitor.Mutex
 
   is-triggered_/bool := false
   // The reason for why this job was triggered.
@@ -380,7 +389,12 @@ class ContainerJob extends Job:
     return Job.schedule-tune-periodic last triggers-armed_.trigger-interval
 
   start -> none:
+    start-stop-mutex_.do: start_
+
+  start_ -> none:
     if running_: return
+    // The job might have been removed while we waited for the mutex.
+    if not scheduler_.has-job this: return
 
     arguments := description_.get "arguments"
     logger_.debug "starting" --tags={
@@ -400,29 +414,40 @@ class ContainerJob extends Job:
     // as started. We handle this case by delaying the reporting
     // of the stopping until we've reported the starting.
     pending-on-stopped/Lambda? := null
-    running_ = containers.start id arguments
-        --on-event=:: | event-kind/int value |
-          if event-kind == containers.Container.EVENT-BACKGROUND-STATE-CHANGE:
-            is-background_ = value
-            logger_.debug "state changed" --tags={"background": value}
-            if running_: scheduler_.on-job-updated
-        --on-stopped=::
-          mark-stopped := ::
-            running_ = null
-            is-triggered_ = false
-            pin-trigger-manager_.rearm-job this
-            scheduler_.on-job-stopped this
-          if running_:
-            mark-stopped.call
-          else:
-            // Register the `mark-stopped` lambda as pending.
-            pending-on-stopped = mark-stopped
+    exception := catch:
+      running_ = containers.start id arguments
+          --on-event=:: | event-kind/int value |
+            if event-kind == containers.Container.EVENT-BACKGROUND-STATE-CHANGE:
+              is-background_ = value
+              logger_.debug "state changed" --tags={"background": value}
+              if running_: scheduler_.on-job-updated
+          --on-stopped=::
+            mark-stopped := ::
+              running_ = null
+              is-triggered_ = false
+              pin-trigger-manager_.rearm-job this
+              scheduler_.on-job-stopped this
+            if running_:
+              mark-stopped.call
+            else:
+              // Register the `mark-stopped` lambda as pending.
+              pending-on-stopped = mark-stopped
+    if exception:
+      // Artemis must survive this. Otherwise, the device restarts over and over
+      // again and can't be updated anymore.
+      logger_.error "failed to start" --tags={
+        "error": exception,
+        "retry": START-RETRY-DELAY,
+      }
+      scheduler_.delay-job this --until=(JobTime.now + START-RETRY-DELAY)
+      return
     scheduler_.on-job-started this
     if pending-on-stopped: pending-on-stopped.call
 
   stop -> none:
-    if not running_: return
-    running_.stop  // Waits until the container has stopped.
+    start-stop-mutex_.do:
+      if not running_: return
+      running_.stop  // Waits until the container has stopped.
 
   restart --wakeup-us/int? -> none:
     wakeup := JobTime.now
