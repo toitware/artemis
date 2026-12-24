@@ -610,9 +610,17 @@ class FleetWithDevices extends Fleet:
     // directory and not just a ref file.
     return fleet-root-or-ref_
 
-  write-devices_ -> none:
-    file := DevicesFile "$fleet-root-or-ref_/$DEVICES-FILE_" devices_
-    file.write
+  /**
+  Adds the given $device to this fleet and to the devices file.
+
+  Reads the file again, as another command might have changed it since this
+    fleet was loaded. Creating devices can take a long time.
+  */
+  add-device_ device/DeviceFleet -> none:
+    devices-file := load-devices-file root --cli=cli_
+    devices-file.devices.add device
+    devices-file.write
+    devices_.add device
 
   /**
   Builds an alias map.
@@ -670,7 +678,6 @@ class FleetWithDevices extends Fleet:
     if not has-group group:
       cli_.ui.abort "Group '$group' not found."
 
-    old-size := devices_.size
     new-file := "$output-directory/$(id).identity"
 
     provision --device-id=id --out-path=new-file
@@ -680,8 +687,7 @@ class FleetWithDevices extends Fleet:
         --group=group
         --aliases=aliases
         --name=name
-    devices_.add device
-    write-devices_
+    add-device_ device
 
     return new-file
 
@@ -765,8 +771,7 @@ class FleetWithDevices extends Fleet:
 
   add-device --device-id/Uuid --name/string? --group/string --aliases/List?:
     if aliases and aliases.is-empty: aliases = null
-    devices_.add (DeviceFleet --id=device-id --group=group --name=name --aliases=aliases)
-    write-devices_
+    add-device_ (DeviceFleet --id=device-id --group=group --name=name --aliases=aliases)
 
   static build-status_ device/DeviceDetailed get-state-events/List? last-event/Event? -> Status_:
     CHECKIN-VERIFICATIONS ::= 5
