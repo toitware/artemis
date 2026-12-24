@@ -20,6 +20,7 @@ class Device:
   static FLASH-CURRENT-STATE_ ::= "current-state"
   static FLASH-CHECKPOINT_ ::= "checkpoint"
   static FLASH-REPORT-STATE-CHECKSUM_ ::= "report-state-checksum"
+  static FLASH-OLD-IMAGES_ ::= "old-images"
 
   static RAM-SAFE-MODE_ ::= "safe-mode"
 
@@ -93,6 +94,13 @@ class Device:
   */
   report-state-checksum_/ByteArray? := null
 
+  /**
+  The IDs, as strings, of the container images that the previous firmware used.
+
+  They might still be in the flash. Null, if there aren't any.
+  */
+  old-images/List? := null
+
   storage_/Storage
 
   constructor --.id --.hardware-id --.organization-id --.firmware-state/Map --storage/Storage:
@@ -107,7 +115,27 @@ class Device:
     previous firmware.
   */
   firmware-validated -> none:
+    // The new firmware doesn't necessarily use the containers that were
+    // installed on top of the previous firmware. Remember their images, as
+    // they otherwise stay in the flash forever.
+    old-state := flash-load_ FLASH-CURRENT-STATE_
+    if old-state is Map:
+      images := old-images ? old-images.copy : []
+      apps := old-state.get "apps" --if-absent=: {:}
+      apps.do --values: | description |
+        image := description is Map and description.get "id"
+        if image is string: images.add image
+      if not images.is-empty: old-images-update images
     flash-store_ FLASH-CURRENT-STATE_ null
+
+  /**
+  Stores the IDs of the images of the previous firmware.
+
+  See $old-images.
+  */
+  old-images-update value/List? -> none:
+    flash-store_ FLASH-OLD-IMAGES_ value
+    old-images = value
 
   /**
   Whether the current state is modified and thus different from
@@ -316,6 +344,7 @@ class Device:
         if not is-validation-pending:
           log.error "current state has different firmware than firmware state"
     report-state-checksum_ = flash-load_ FLASH-REPORT-STATE-CHECKSUM_
+    old-images = flash-load_ FLASH-OLD-IMAGES_
 
   /**
   Stores the states into the flash after simplifying them.

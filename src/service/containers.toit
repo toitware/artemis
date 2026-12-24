@@ -99,20 +99,28 @@ class ContainerManager:
       --state/any
       --reader/io.Reader?=null:
     if reader:
-      writer/containers.ContainerImageWriter := ?
-      size := reader.content-size
-      if size:
-        logger_.info "image download" --tags={"id": id, "size": size}
-        writer = containers.ContainerImageWriter size
-        while data := reader.read: writer.write data
-      else:
-        logger_.warn "image download with unknown size" --tags={"id": id}
-        data := utils.read-all reader
-        writer = containers.ContainerImageWriter data.size
-        writer.write data
-      image := writer.commit
+      writer/containers.ContainerImageWriter? := null
+      image/Uuid? := null
+      try:
+        size := reader.content-size
+        if size:
+          logger_.info "image download" --tags={"id": id, "size": size}
+          writer = containers.ContainerImageWriter size
+          while data := reader.read: writer.write data
+        else:
+          logger_.warn "image download with unknown size" --tags={"id": id}
+          data := utils.read-all reader
+          writer = containers.ContainerImageWriter data.size
+          writer.write data
+        image = writer.commit
+      finally:
+        // If the download failed, the space that is reserved in the flash must be
+        // available for the next attempt.
+        if writer: writer.close
       logger_.info "image downloaded" --tags={"id": image}
-      if image != id: throw "invalid state"
+      if image != id:
+        if not images_.contains image: containers.uninstall image
+        throw "invalid state"
       images_.add id
     else if not images_.contains id:
       return null
@@ -131,13 +139,26 @@ class ContainerManager:
 
   uninstall job/ContainerJob -> none:
     remove_ job --message="uninstall"
-    id := job.id
+    uninstall-image-if-unused_ job.id
+
+  /**
+  Uninstalls the images with the given $ids from the flash, unless they are used.
+
+  The $ids are strings.
+  */
+  uninstall-unused-images ids/List -> none:
+    ids.do: | value/string |
+      id/Uuid? := null
+      catch: id = Uuid.parse value
+      if id and images_.contains id: uninstall-image-if-unused_ id
+
+  uninstall-image-if-unused_ id/Uuid -> none:
     // TODO(kasper): We could consider using reference counting
     // here instead of running through the jobs.
     preserve := images-bundled_.contains id
         or jobs_.any --values: it.id == id
     if preserve: return
-    containers.uninstall job.id
+    containers.uninstall id
     images_.remove id
     logger_.info "image uninstalled" --tags={"id": id}
 
