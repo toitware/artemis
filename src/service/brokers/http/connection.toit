@@ -92,7 +92,9 @@ class HttpSecurityStore_ extends http.SecurityStore:
   static bucket ::= storage.Bucket.open --ram "toit.io/artemis/tls"
 
   store-session-data host/string port/int data/ByteArray -> none:
-    bucket[key_ host port] = data
+    // The RTC memory might be full. The next connection then does a full handshake.
+    exception := catch: bucket[key_ host port] = data
+    if exception: delete-session-data host port
 
   delete-session-data host/string port/int -> none:
     bucket.remove (key_ host port)
