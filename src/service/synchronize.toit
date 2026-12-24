@@ -256,7 +256,7 @@ class SynchronizeJob extends TaskJob:
         // If we're no longer forced to stay offline, we may be
         // able to run the synchronization job now.
         control-level-offline_--
-        if control-level-online_ == 0:
+        if control-level-offline_ == 0:
           logger_.info "request to run offline - stop"
           scheduler_.on-job-updated
     else:
@@ -593,7 +593,8 @@ class SynchronizeJob extends TaskJob:
 
     // Keep track of the last time we succesfully synchronized.
     device_.synchronized-last-us-update Time.monotonic-us
-    watchdog_.feed
+    // Without a watchdog the device still works. See the constructor.
+    if watchdog_: watchdog_.feed
 
     // Go back to being connected to the broker. Having just
     // synchronized gives us confidence to run more jobs, so let
