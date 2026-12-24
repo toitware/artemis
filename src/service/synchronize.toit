@@ -576,12 +576,13 @@ class SynchronizeJob extends TaskJob:
     // firmware if requested to do so.
     if is-firmware-validation-pending_ and state >= STATE-CONNECTED-TO-BROKER:
       if firmware.validate:
-        device_.firmware-validated
         // We avoid marking the firmware as clean here, because we
         // prefer only doing that when the firmware service has
         // told us that no validation is pending. This is only done
         // from the constructor.
         is-firmware-validation-pending_ = false
+        // Must be last. If it fails, we must not roll back the firmware.
+        device_.firmware-validated
         logger_.info "firmware update: validated after connecting to broker"
       else:
         logger_.error "firmware update: failed to validate"

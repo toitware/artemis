@@ -118,14 +118,18 @@ class Device:
     // The new firmware doesn't necessarily use the containers that were
     // installed on top of the previous firmware. Remember their images, as
     // they otherwise stay in the flash forever.
-    old-state := flash-load_ FLASH-CURRENT-STATE_
-    if old-state is Map:
-      images := old-images ? old-images.copy : []
-      apps := old-state.get "apps" --if-absent=: {:}
-      apps.do --values: | description |
-        image := description is Map and description.get "id"
-        if image is string: images.add image
-      if not images.is-empty: old-images-update images
+    // This must not keep us from finishing the validation. If a container has
+    // filled up the flash, there might not be enough space.
+    exception := catch:
+      old-state := flash-load_ FLASH-CURRENT-STATE_
+      if old-state is Map:
+        images := old-images ? old-images.copy : []
+        apps := old-state.get "apps" --if-absent=: {:}
+        apps.do --values: | description |
+          image := description is Map and description.get "id"
+          if image is string: images.add image
+        if not images.is-empty: old-images-update images
+    if exception: log.warn "can't remember old images" --tags={"error": exception}
     flash-store_ FLASH-CURRENT-STATE_ null
 
   /**

@@ -31,6 +31,7 @@ main:
 
   test-failed-download dog
   test-old-images dog
+  test-validation-with-full-flash
 
   // The watchdog provider would keep the process running.
   exit 0
@@ -150,3 +151,20 @@ test-old-images dog/Watchdog:
   expect (manager.images_.contains unrelated)
   expect-null device.old-images
   storage.flash-store Device.FLASH-CURRENT-STATE_ null
+
+/** A storage that has no space left for additional entries. */
+class FullStorage extends Storage:
+  flash-store key/string value/any -> none:
+    if value != null: throw "OUT_OF_SPACE"
+    super key value
+
+test-validation-with-full-flash:
+  storage := Storage
+  id := random-uuid
+  device := create-device storage --firmware="old" --apps={:}
+  device.state-container-install-or-update "test" { "id": "$id" }
+
+  device = create-device FullStorage --firmware="new" --apps={:}
+  // An exception would make Artemis roll back the firmware.
+  device.firmware-validated
+  expect-null (storage.flash-load Device.FLASH-CURRENT-STATE_)
