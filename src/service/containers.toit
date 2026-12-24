@@ -172,7 +172,8 @@ class Triggers:
   constructor:
 
   constructor.from-description triggers/Map?:
-    triggers.do: | name/string value |
+    // The descriptions of containers without triggers don't have an entry for them.
+    (triggers or {:}).do: | name/string value |
       if name == "boot": trigger-boot = true
       if name == "install": trigger-install = true
       if name == "interval": trigger-interval = (Duration --s=value)
