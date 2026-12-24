@@ -278,14 +278,20 @@ class Sdk:
 
   /**
   Extracts the given $envelope-path to the given $output-path.
+
+  If $partition-table-path is given, it replaces the partition table of the envelope.
   */
   extract-image
       --output-path/string
       --envelope-path/string
+      --partition-table-path/string?
       --config-path/string
       --partitions/List?:
     if partitions and not partitions.is-empty:
       throw "Partitions are not supported for binary images."
+
+    if not is-dev-setup and partition-table-path and (semver.compare version "v2.0.0-alpha.167") < 0:
+      throw "Partition tables are not supported for SDK versions older than v2.0.0-alpha.167."
 
     format/string := ?
     if (semver.compare version "v2.0.0-alpha.167") < 0:
@@ -300,6 +306,8 @@ class Sdk:
       "--output", output-path,
       "--format", format,
     ]
+    if partition-table-path:
+      arguments += [ "--partitions", partition-table-path ]
     run-firmware arguments
 
   /**
