@@ -750,7 +750,13 @@ class Broker:
       current-state := device.reported-state-current or device.reported-state-firmware
       if not current-state:
         cli_.ui.abort "Unknown device state."
-      firmware := Firmware.encoded current-state["firmware"]
+      if not device.goal and not device.reported-state-firmware:
+        throw "No known firmware information for device."
+      new-goal := device.goal or device.reported-state-firmware
+
+      // The device updates to the firmware of the goal before it installs the
+      // container. An image only works with the SDK it was built for.
+      firmware := Firmware.encoded new-goal["firmware"]
       sdk-version := firmware.sdk-version
       sdk := get-sdk sdk-version --cli=cli_
       program := CompiledProgram.application application-path --sdk=sdk
@@ -773,9 +779,6 @@ class Broker:
           file.write-contents program.image64 --path="$tmp-dir/image64.bin"
           store.move tmp-dir
 
-      if not device.goal and not device.reported-state-firmware:
-        throw "No known firmware information for device."
-      new-goal := device.goal or device.reported-state-firmware
       cli_.ui.emit --info "Installing container '$app-name'."
       apps := new-goal.get "apps" --if-absent=: {:}
       apps[app-name] = build-container-description_
