@@ -9,11 +9,13 @@ import .watchdog
 
 class Scheduler:
   static MAX-WAIT-DURATION/Duration ::= Duration --s=(WATCHDOG-TIMEOUT-S - 3)
+  static STOP-TIMEOUT/Duration ::= Duration --s=2
 
   signal_ ::= SchedulerSignal_
   logger_/log.Logger
   device_/Device
   runlevel_/int := Job.RUNLEVEL-CRITICAL
+  is-rebooting_/bool := false
   watchdog_/Watchdog
 
   jobs_ ::= []
@@ -30,6 +32,16 @@ class Scheduler:
     try:
       while true:
         watchdog_.feed
+        if is-rebooting_:
+          runlevel_ = Job.RUNLEVEL-STOP
+          stop-jobs_ --timeout=STOP-TIMEOUT
+          if not has-running-jobs_:
+            watchdog_.feed
+            // Wake up right away instead of waiting for the next job.
+            return JobTime.now
+          signal_.wait JobTime.now + MAX-WAIT-DURATION
+          continue
+
         now := JobTime.now
         next := start-due-jobs_ now
         if has-running-jobs_:
@@ -65,24 +77,56 @@ class Scheduler:
     job.stop
     jobs_.remove job
 
-  transition --runlevel/int --timeout=(Duration --s=2) -> none:
+  /** Whether a reboot has been requested through $reboot. */
+  is-rebooting -> bool:
+    return is-rebooting_
+
+  /**
+  Requests a reboot.
+
+  Makes $run stop all jobs and return with a wakeup time that is due right away.
+    This method does not wait for that.
+
+  The task that executes $run must stop the jobs. The caller is typically a job
+    itself, or the handler of a request from a container. Those tasks are canceled
+    as soon as their job or container is stopped, and would thus leave the
+    remaining jobs running.
+  */
+  reboot -> none:
+    if is-rebooting_: return
+    logger_.info "reboot requested"
+    is-rebooting_ = true
+    signal_.awaken
+
+  transition --runlevel/int --timeout=STOP-TIMEOUT -> none:
     existing := runlevel_
     runlevel_ = runlevel
     if runlevel > existing:
       logger_.info "runlevel increasing" --tags={"runlevel": runlevel}
       signal_.awaken
     else if runlevel < existing:
-      catch --unwind=(: it != DEADLINE-EXCEEDED-ERROR):
-        with-timeout timeout:
-          jobs_.do: | job/Job |
-            // Stop all running jobs that have a too high runlevel,
-            // one by one. Calling $Job.stop waits until the the
-            // job is actually stopped and the scheduler has been
-            // notified through a call to $on_job_stopped.
-            if job.is-running and job.runlevel > runlevel: job.stop
+      if stop-jobs_ --timeout=timeout:
         logger_.info "runlevel decreasing" --tags={"runlevel": runlevel}
-        return
-      logger_.warn "runlevel decreasing timed out" --tags={"runlevel": runlevel}
+      else:
+        logger_.warn "runlevel decreasing timed out" --tags={"runlevel": runlevel}
+
+  /**
+  Stops all jobs that aren't allowed to run at the current runlevel.
+
+  Returns false if that took longer than the given $timeout.
+  */
+  stop-jobs_ --timeout/Duration -> bool:
+    runlevel := runlevel_
+    catch --unwind=(: it != DEADLINE-EXCEEDED-ERROR):
+      with-timeout timeout:
+        jobs_.do: | job/Job |
+          // Stop all running jobs that have a too high runlevel,
+          // one by one. Calling $Job.stop waits until the the
+          // job is actually stopped and the scheduler has been
+          // notified through a call to $on_job_stopped.
+          if job.is-running and job.runlevel > runlevel: job.stop
+      return true
+    return false
 
   on-job-started job/Job -> none:
     job.scheduler-ran-last_ = JobTime.now
