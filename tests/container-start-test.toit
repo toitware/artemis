@@ -35,6 +35,7 @@ main arguments:
 
   test-failing-start dog
   test-concurrent-changes dog
+  test-canceled-changes dog
 
   exit 0
 
@@ -125,4 +126,51 @@ test-concurrent-changes dog/Watchdog:
       sleep --ms=20
       // None of the containers must have been started after it was uninstalled.
       jobs.do: | job/ContainerJob | expect-not job.is-running
+    expect-equals 1 manager.scheduler_.jobs_.size
+
+test-canceled-changes dog/Watchdog:
+  with-manager dog: | manager/ContainerManager |
+    description := {
+      "id": "$containers.current",
+      "arguments": { "forever": true },
+      "triggers": { "install": 1 },
+    }
+    job := manager.create
+        --name="app"
+        --id=containers.current
+        --state=null
+        --description=description
+    manager.install job
+    // A container can request to go offline at any time. That cancels the
+    // synchronization, which might just be updating a container.
+    20.repeat: | yields/int |
+      while not job.is-running: sleep --ms=5
+      done := monitor.Latch
+      update-task := task::
+        try:
+          manager.update job description
+        finally:
+          critical-do: done.set null
+      yields.repeat: yield
+      update-task.cancel
+      done.get
+      // The container must still be known to the scheduler.
+      expect (manager.scheduler_.has-job job)
+      expect-equals 2 manager.scheduler_.jobs_.size
+
+    // A container that is uninstalled must not keep running.
+    running := null
+    while not running:
+      running = job.running_
+      sleep --ms=5
+    uninstall-done := monitor.Latch
+    uninstall-task := task::
+      try:
+        manager.uninstall job
+      finally:
+        critical-do: uninstall-done.set null
+    yield
+    uninstall-task.cancel
+    uninstall-done.get
+    expect-not job.is-running
     expect-equals 1 manager.scheduler_.jobs_.size

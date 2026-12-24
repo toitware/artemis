@@ -131,7 +131,10 @@ class ContainerManager:
     add_ job --message="install"
 
   uninstall job/ContainerJob -> none:
-    remove_ job --message="uninstall"
+    // The synchronization can be canceled at any time, for example because a
+    // container wants to go offline. The container must be stopped nevertheless,
+    // as nobody knows it anymore.
+    critical-do: remove_ job --message="uninstall"
     id := job.id
     // TODO(kasper): We could consider using reference counting
     // here instead of running through the jobs.
@@ -143,15 +146,18 @@ class ContainerManager:
     logger_.info "image uninstalled" --tags={"id": id}
 
   update job/ContainerJob description/Map -> none:
-    scheduler_.remove-job job
-    job.update description
-    pin-trigger-manager_.update-job job
-    // After updating the description of an app, we consider it
-    // as newly installed. Rearm it if it has an install trigger.
-    if job.has-install-trigger:
-      job.trigger (Trigger.encode Trigger.KIND-INSTALL)
-    logger_.info "update" --tags=job.tags
-    scheduler_.add-job job
+    // If the synchronization was canceled in the middle of this, the scheduler
+    // wouldn't know the container anymore.
+    critical-do:
+      scheduler_.remove-job job
+      job.update description
+      pin-trigger-manager_.update-job job
+      // After updating the description of an app, we consider it
+      // as newly installed. Rearm it if it has an install trigger.
+      if job.has-install-trigger:
+        job.trigger (Trigger.encode Trigger.KIND-INSTALL)
+      logger_.info "update" --tags=job.tags
+      scheduler_.add-job job
 
   add_ job/ContainerJob --message/string -> none:
     jobs_[job.name] = job
