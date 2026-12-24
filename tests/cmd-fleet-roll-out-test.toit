@@ -44,6 +44,11 @@ main args:
     expect-equals pod2-id (goal-pod new-broker.test-broker device2)
     expect-equals pod1-id (goal-pod fleet.tester.broker device1)
 
+    // Updating a single device doesn't need the old broker to know it either.
+    pod2-id = upload-pod fleet "pod2"
+    fleet.run ["device", "update", "--device", device2, "pod2@latest"]
+    expect-equals pod2-id (goal-pod new-broker.test-broker device2)
+
 upload-pod fleet/TestFleet name/string -> Uuid:
   return device-extract.upload-pod
       --fleet=fleet

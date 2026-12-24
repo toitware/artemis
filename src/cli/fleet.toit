@@ -705,6 +705,9 @@ class FleetWithDevices extends Fleet:
           --organization-id=organization-id
           --tmp-directory=artemis.tmp-directory
           --cli=cli_
+      // Devices that were added after the migration started are only known
+      // to the new broker.
+      if (old-broker.get-devices --device-ids=[device-id]).is-empty: continue.do
       old-broker.update --device-id=device-id --pod=pod
 
   /**
