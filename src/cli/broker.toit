@@ -394,7 +394,6 @@ class Broker:
     tag-errors := []
     tags.do: | tag/string |
       pod-entries.do: | pod-entry/PodRegistryEntry |
-        print-on-stderr_ "pod-entry: $pod-entry.to-json"
         exception := catch --unwind=(: not is-existing-tag-error_ it):
           broker-connection_.pod-registry-tag-set
               --pod-description-id=pod-entry.pod-description-id
