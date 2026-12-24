@@ -725,14 +725,17 @@ class FleetWithDevices extends Fleet:
         ui.abort "Device $fleet-device.id is unknown to the broker."
 
     pods-per-group := {:}  // From group-name to Pod.
-    pods := fleet-devices.map: | fleet-device/DeviceFleet |
+    pods := {:}  // From device-id to Pod.
+    fleet-devices.do: | fleet-device/DeviceFleet |
       group-name := fleet-device.group
-      pods-per-group.get group-name --init=: download (pod-reference-for-group group-name)
+      pods[fleet-device.id] = pods-per-group.get group-name --init=:
+        download (pod-reference-for-group group-name)
 
     is-migrating := not fleet-file_.migrating-from.is-empty
+    // Brokers may return the devices in a different order.
     broker.roll-out
         --devices=detailed-devices.values
-        --pods=pods
+        --pods=(detailed-devices.keys.map: pods[it])
         --diff-bases=diff-bases
         --warn-only-trivial=not is-migrating
 
@@ -752,8 +755,12 @@ class FleetWithDevices extends Fleet:
       // We could filter out devices that were already known in the new broker, but
       // it's easier and more robust to update all devices.
       // This also makes it possible to move forward and backward between two brokers.
+      // Devices that were added after the migration started are missing here.
       detailed-devices = old-broker.get-devices --device-ids=device-ids
-      old-broker.roll-out --devices=detailed-devices.values --pods=pods --diff-bases=diff-bases
+      old-broker.roll-out
+          --devices=detailed-devices.values
+          --pods=(detailed-devices.keys.map: pods[it])
+          --diff-bases=diff-bases
       ui.emit --info "Successfully rolled out to '$server-name' broker (migration in progress)."
 
   pod-reference-for-group name/string -> PodReference:
