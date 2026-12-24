@@ -538,6 +538,12 @@ class SynchronizeJob extends TaskJob:
     // state changes over dealing with any pending steps.
     if goal.has-pending-steps: return goal
 
+    if old-images := device_.old-images:
+      // All containers of the goal are installed. The images of the previous
+      // firmware that aren't used by now aren't needed anymore.
+      containers_.uninstall-unused-images old-images
+      device_.old-images-update null
+
     // We have successfully finished processing the new goal state
     // and any pending steps. Inform the broker.
     transition-to_ STATE-CONNECTED-TO-BROKER
@@ -570,12 +576,13 @@ class SynchronizeJob extends TaskJob:
     // firmware if requested to do so.
     if is-firmware-validation-pending_ and state >= STATE-CONNECTED-TO-BROKER:
       if firmware.validate:
-        device_.firmware-validated
         // We avoid marking the firmware as clean here, because we
         // prefer only doing that when the firmware service has
         // told us that no validation is pending. This is only done
         // from the constructor.
         is-firmware-validation-pending_ = false
+        // Must be last. If it fails, we must not roll back the firmware.
+        device_.firmware-validated
         logger_.info "firmware update: validated after connecting to broker"
       else:
         logger_.error "firmware update: failed to validate"
