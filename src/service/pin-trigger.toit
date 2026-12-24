@@ -28,6 +28,14 @@ interface PinTriggerManager:
   */
   update-job job/ContainerJob -> none
 
+  /**
+  Removes the given $job from this manager.
+
+  Closes the watchers that aren't needed anymore, so that other containers
+    can use the pins.
+  Does nothing if the $job is not known to this manager.
+  */
+  remove-job job/ContainerJob -> none
 
   /**
   Rearms the watchers for the given $job if it has pin triggers.
