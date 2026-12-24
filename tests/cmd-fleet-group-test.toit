@@ -149,10 +149,10 @@ run-test fleet/TestFleet:
     expect-equals "test-group-5" device.group
 
   // Rename it back, so that the rest of the tests continue to work.
+  // The pod doesn't change, so there is no need for '--force'.
   fleet.run [
         "fleet", "group", "update", "test-group-5",
         "--name", "default",
-        "--force",
       ]
 
   devices-file = fleet-lib.FleetWithDevices.load-devices-file fleet.fleet-dir --cli=fleet.tester.cli
