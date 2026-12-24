@@ -41,6 +41,7 @@ main:
       (ByteArray 87 --initial=42) + MOBY-2705.to-byte-array + (ByteArray 87 --initial=91)
 
   odd-size-test
+  rough-hash-code-test
 
 one-way --fast/bool -> none:
   zeros := ByteArray 32
@@ -324,6 +325,20 @@ odd-size-test:
 
           expect-equals new.size round-tripped.size
           expect-equals new test-writer.writer.bytes
+
+/// Actions that are roughly equal must have the same rough hash code. Otherwise,
+///   the sets of actions don't find them.
+rough-hash-code-test:
+  bytes := ByteArray 64
+  state := InitialState_ (OldData bytes 0 0) bytes
+  previous/Action? := null
+  // Between 4 and 9 matches are considered to be roughly the same.
+  for count := 4; count < 10; count++:
+    action := BuildingDiffZero_.private_ state state.diff-table 40 40 100 count
+    if previous:
+      expect (action.roughly-equals previous)
+      expect-equals previous.rough-hash-code action.rough-hash-code
+    previous = action
 
 MOBY-2705 ::= """\
 Call me Ishmael. Some years ago—never mind how long precisely—having
