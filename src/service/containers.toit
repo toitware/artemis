@@ -50,7 +50,7 @@ class ContainerManager:
       if is-bundled: images-bundled_.add image.id
 
   load state/Map saved-states/Map -> none:
-    apps := state.get "apps" --if-absent=: return
+    apps := state.get "apps" --if-absent=: {:}
     apps.do: | name description |
       id/Uuid? := null
       catch: id = Uuid.parse (description.get ContainerJob.KEY-ID)
@@ -128,9 +128,12 @@ class ContainerManager:
     if job.has-install-trigger:
       job.trigger (Trigger.encode Trigger.KIND-INSTALL)
     add_ job --message="install"
+    pin-trigger-manager_.update-job job
 
   uninstall job/ContainerJob -> none:
     remove_ job --message="uninstall"
+    // Must be after the job has stopped, since that rearms its triggers.
+    pin-trigger-manager_.remove-job job
     id := job.id
     // TODO(kasper): We could consider using reference counting
     // here instead of running through the jobs.
