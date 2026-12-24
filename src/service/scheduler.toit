@@ -16,7 +16,10 @@ class Scheduler:
   runlevel_/int := Job.RUNLEVEL-CRITICAL
   watchdog_/Watchdog
 
-  jobs_ ::= []
+  // The list is replaced, and never modified, when jobs are added or removed.
+  // Iterations over it start and stop jobs. That takes a while, so other tasks
+  // can add and remove jobs in the meantime.
+  jobs_/List := []
 
   constructor logger/log.Logger .device_ --watchdog/Watchdog:
     logger_ = logger.with-name "scheduler"
@@ -54,7 +57,7 @@ class Scheduler:
 
   add-job job/Job -> none:
     job.scheduler_ = this
-    jobs_.add job
+    jobs_ = jobs_ + [job]
     signal_.awaken
 
   delay-job job/Job --until/JobTime -> none:
@@ -62,8 +65,12 @@ class Scheduler:
     signal_.awaken
 
   remove-job job/Job -> none:
+    // Remove the job before stopping it, so it isn't started again.
+    jobs_ = jobs_.filter: not identical it job
     job.stop
-    jobs_.remove job
+
+  has-job job/Job -> bool:
+    return jobs_.any: identical it job
 
   transition --runlevel/int --timeout=(Duration --s=2) -> none:
     existing := runlevel_
@@ -106,6 +113,8 @@ class Scheduler:
     first/JobTime? := null
     jobs_.do: | job/Job |
       if job.is-running or job.runlevel > runlevel_: continue.do
+      // The job might have been removed while we started another one.
+      if not has-job job: continue.do
       next ::= job.schedule now job.scheduler-ran-last_
       if not next: continue.do
       if next <= now:
