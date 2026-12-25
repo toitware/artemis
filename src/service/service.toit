@@ -76,7 +76,8 @@ run-artemis device/Device server-config/ServerConfig -> Duration
   scheduler.add-job synchronizer
 
   // Add the container jobs based on the current device state.
-  containers.load device.current-state job-states
+  missing := containers.load device.current-state job-states
+  if not missing.is-empty: device.state-containers-missing missing
 
   // Run the scheduler until it terminates and gives us
   // the wakeup time for the next job to run. While we
