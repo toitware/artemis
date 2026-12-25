@@ -110,7 +110,10 @@ class FlashLog:
 
       encoded-size := encode-next_ buffer bytes
       assert: size == encoded-size
-      region_.write --at=write-offset_ buffer[..size]
+      // Write the first byte last. Until then, the entry isn't visible, so
+      // losing power can't leave a truncated entry behind.
+      if size > 1: region_.write --at=(write-offset_ + 1) buffer[1..size]
+      region_.write --at=write-offset_ buffer[..1]
       write-offset_ += size
 
   /**
@@ -271,6 +274,31 @@ class FlashLog:
         --at=(page + HEADER-CHECKSUM-OFFSET_)
         buffer[HEADER-CHECKSUM-OFFSET_..HEADER-SIZE_]
     return count
+
+  /**
+  Completes the commit of the given $page if it was interrupted.
+
+  Programming flash only clears bits. If the write of the checksum and
+    the count was interrupted, then all bits that should be set still are,
+    and writing the same values again finishes the job.
+
+  Returns whether the page was changed.
+  */
+  complete-commit_ page/int buffer/ByteArray -> bool:
+    region_.read --from=page buffer
+    if (LITTLE-ENDIAN.uint32 buffer HEADER-MARKER-OFFSET_) != MARKER_: return false
+    if not (SN.is-valid (LITTLE-ENDIAN.uint32 buffer HEADER-SN-OFFSET_)): return false
+    checksum := LITTLE-ENDIAN.uint32 buffer HEADER-CHECKSUM-OFFSET_
+    count := LITTLE-ENDIAN.uint16 buffer HEADER-COUNT-OFFSET_
+    if checksum == 0xffff_ffff and count == 0xffff: return false  // Uncommitted.
+    actual-count := decode-count_ buffer
+    if actual-count == 0 or count & actual-count != actual-count: return false
+    buffer.fill 0xff --from=HEADER-CHECKSUM-OFFSET_ --to=HEADER-SIZE_
+    crc32 := crc.Crc32
+    crc32.add buffer
+    if checksum & crc32.get-as-int != crc32.get-as-int: return false
+    if checksum == crc32.get-as-int and count == actual-count: return false
+    return (commit-if-non-empty_ buffer page) > 0
 
   decode-count_ buffer/ByteArray -> int:
     count := 0
@@ -442,12 +470,17 @@ class FlashLog:
     last-count/int := -1
 
     for page := 0; page < capacity; page += capacity-per-page_:
-      is-committed-page_ page buffer: | sn is-acked count |
+      is-committed := false
+      check := : | sn is-acked count |
+        is-committed = true
         if not last-page or (api.ArtemisService.channel-position-compare sn last-sn) > 0:
           last-page = page
           last-sn = sn
           last-is-acked = is-acked
           last-count = count
+      is-committed-page_ page buffer check
+      if not is-committed and complete-commit_ page buffer:
+        is-committed-page_ page buffer check
 
     if not last-page:
       // Couldn't find a page. Start from scratch with
@@ -533,8 +566,11 @@ class FlashLog:
       if buffer[cursor] == 0xff:
         for i := cursor + 1; i < capacity-per-page_; i++:
           if buffer[i] != 0xff:
-            // Page must have all trailing bits set.
-            return null
+            // An interrupted append left garbage behind. The entries
+            // before it are fine, but nothing can be appended anymore.
+            // Without any entries the page is useless.
+            if cursor == HEADER-SIZE_: return null
+            return page + capacity-per-page_
         return page + cursor
       cursor++
     return page + cursor
