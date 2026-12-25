@@ -37,6 +37,8 @@ class ContainerManager:
   jobs_ ::= {:}           // Map<string, ContainerJob>
   images_ ::= {}          // Set<Uuid>
   images-bundled_ ::= {}  // Set<Uuid>
+  // The names of the containers that connections need.
+  required-names_ ::= {}  // Set<string>
   pin-trigger-manager_/PinTriggerManager ::= ?
 
   constructor logger/log.Logger .scheduler_ .pin-trigger-manager_:
@@ -50,6 +52,14 @@ class ContainerManager:
       if is-bundled: images-bundled_.add image.id
 
   load state/Map saved-states/Map -> none:
+    // Remember which containers are needed by connections. The connections only
+    // change with the firmware, but the containers can be installed later.
+    // TODO(florian): should required containers be started on-demand?
+    connections := state.get "connections" --if-absent=: []
+    connections.do: | connection/Map |
+      requires/List? := connection.get "requires"
+      if requires: required-names_.add-all requires
+
     apps := state.get "apps" --if-absent=: return
     apps.do: | name description |
       id/Uuid? := null
@@ -65,16 +75,6 @@ class ContainerManager:
         if job.has-boot-trigger:
           job.trigger (Trigger.encode Trigger.KIND-BOOT)
         add_ job --message="load"
-
-    // Mark containers that are needed by connections as required.
-    // TODO(florian): should required containers be started on-demand?
-    connections := state.get "connections"
-    connections.do: | connection/Map |
-      requires/List? := connection.get "requires"
-      if requires:
-        requires.do: | required-name/string |
-          job := get --name=required-name
-          if job: job.is-required_ = true
 
     pin-trigger-manager_.start jobs_.values --scheduler=scheduler_ --logger=logger_
 
@@ -153,6 +153,7 @@ class ContainerManager:
     scheduler_.add-job job
 
   add_ job/ContainerJob --message/string -> none:
+    job.is-required_ = required-names_.contains job.name
     jobs_[job.name] = job
     scheduler_.add-job job
     logger_.info message --tags=job.tags
