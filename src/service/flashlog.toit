@@ -276,15 +276,17 @@ class FlashLog:
     return count
 
   /**
-  Completes the commit of the given $page if it was interrupted.
+  Completes the commit or the acknowledgment of the given $page if it was
+    interrupted.
 
   Programming flash only clears bits. If the write of the checksum and
     the count was interrupted, then all bits that should be set still are,
-    and writing the same values again finishes the job.
+    and writing the same values again finishes the job. If clearing the
+    count was interrupted, then it only has bits that were set before.
 
   Returns whether the page was changed.
   */
-  complete-commit_ page/int buffer/ByteArray -> bool:
+  complete-header_ page/int buffer/ByteArray -> bool:
     region_.read --from=page buffer
     if (LITTLE-ENDIAN.uint32 buffer HEADER-MARKER-OFFSET_) != MARKER_: return false
     if not (SN.is-valid (LITTLE-ENDIAN.uint32 buffer HEADER-SN-OFFSET_)): return false
@@ -292,12 +294,17 @@ class FlashLog:
     count := LITTLE-ENDIAN.uint16 buffer HEADER-COUNT-OFFSET_
     if checksum == 0xffff_ffff and count == 0xffff: return false  // Uncommitted.
     actual-count := decode-count_ buffer
-    if actual-count == 0 or count & actual-count != actual-count: return false
+    if actual-count == 0: return false
     buffer.fill 0xff --from=HEADER-CHECKSUM-OFFSET_ --to=HEADER-SIZE_
     crc32 := crc.Crc32
     crc32.add buffer
     if checksum & crc32.get-as-int != crc32.get-as-int: return false
-    if checksum == crc32.get-as-int and count == actual-count: return false
+    if checksum == crc32.get-as-int:
+      if count == actual-count: return false
+      if count & actual-count == count:
+        region_.write --at=(page + HEADER-COUNT-OFFSET_) #[0, 0]
+        return true
+    if count & actual-count != actual-count: return false
     return (commit-if-non-empty_ buffer page) > 0
 
   decode-count_ buffer/ByteArray -> int:
@@ -479,7 +486,7 @@ class FlashLog:
           last-is-acked = is-acked
           last-count = count
       is-committed-page_ page buffer check
-      if not is-committed and complete-commit_ page buffer:
+      if not is-committed and complete-header_ page buffer:
         is-committed-page_ page buffer check
 
     if not last-page:

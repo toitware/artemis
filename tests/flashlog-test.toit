@@ -51,6 +51,7 @@ main:
     :: test-repair-on-ack,
     :: test-repair-interrupted-append,
     :: test-repair-interrupted-commit,
+    :: test-repair-interrupted-acknowledge,
 
     :: test-invalid-page-start,
     :: test-invalid-write-offset,
@@ -1079,6 +1080,22 @@ test-repair-interrupted-commit:
           entries + [ #[6, 7, 8] ]
           read-all flashlog --expected-first-sn=5
       flashlog.close
+
+test-repair-interrupted-acknowledge:
+  // Clearing the count (3) was interrupted.
+  [ 1, 2 ].do: | count/int |
+    flashlog := TestFlashLog.construct --reset --repair [
+      { "sn": 5, "entries": [ #[1], #[2], #[3] ] },
+      { "sn": 8, "entries": [ #[4], #[5] ], "state": "uncommitted" },
+      {:},
+    ]
+    flashlog.region_.write --at=FlashLog.HEADER-COUNT-OFFSET_ #[count, 0]
+    flashlog.reset
+    flashlog.append #[6, 7, 8]
+    expect-structural-equals
+        [ #[4], #[5], #[6, 7, 8] ]
+        read-all flashlog --expected-first-sn=8
+    flashlog.close
 
 test-invalid-page-start:
   [ -4096, -1, 1, 4000, 4097, 8191, 8192, 12288, 12289 ].do:
