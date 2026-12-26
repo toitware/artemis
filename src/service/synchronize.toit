@@ -188,6 +188,12 @@ class SynchronizeJob extends TaskJob:
   control-level-online_/int := 0
   control-level-offline_/int := 0
 
+  // Requests to go offline can interrupt a run before it has synchronized. In
+  // that case we go back to the time of the run before it.
+  last-before-run_/JobTime? := null
+  has-synchronized_/bool := false
+  is-interrupted_/bool := false
+
   storage_/Storage
   watchdog-client_/WatchdogServiceClient?
   watchdog_/Watchdog?
@@ -248,17 +254,16 @@ class SynchronizeJob extends TaskJob:
         if control-level-online_ == 0:
           logger_.info "request to run online - stop"
       else:
-        // Restart the watchdog.
-        // We start the timer from scratch. This means that repeated
-        // requests to go offline can prevent the watchdog from triggering.
-        start-watchdog_ watchdog_ device_.max-offline
-
         // If we're no longer forced to stay offline, we may be
         // able to run the synchronization job now.
         control-level-offline_--
-        if control-level-online_ == 0:
+        if control-level-offline_ == 0:
           logger_.info "request to run offline - stop"
           scheduler_.on-job-updated
+          // Restart the watchdog.
+          // We start the timer from scratch. This means that repeated
+          // requests to go offline can prevent the watchdog from triggering.
+          start-watchdog_ watchdog_ device_.max-offline
     else:
       if online:
         control-level-online_++
@@ -276,19 +281,24 @@ class SynchronizeJob extends TaskJob:
         // job right away. This is somewhat abrupt, but if users
         // need to control the network, we do not want to return
         // from this method without having shut it down.
-        stop-watchdog_ watchdog_
+        // Count the request first. The container can end while we wait for
+        // the watchdog, and the closing of the request is then counted, too.
         control-level-offline_++
         if control-level-offline_ == 1:
           logger_.info "request to run offline - start"
+          stop-watchdog_ watchdog_
+          // The request may have ended while we waited for the watchdog.
+          if control-level-offline_ == 0: return
+          is-interrupted_ = true
           stop
 
   runlevel -> int:
     return Job.RUNLEVEL-CRITICAL
 
   schedule now/JobTime last/JobTime? -> JobTime?:
-    if is-firmware-validation-pending_ or safe-mode_ or not last: return now
+    if is-firmware-validation-pending_ or safe-mode_: return now
     if control-level-offline_ > 0: return null
-    if control-level-online_ > 0: return now
+    if control-level-online_ > 0 or not last: return now
     max-offline := device_.max-offline
     schedule/JobTime := ?
     if max-offline:
@@ -307,12 +317,20 @@ class SynchronizeJob extends TaskJob:
       scheduler_.transition --runlevel=Job.RUNLEVEL-NORMAL
     return schedule
 
-  schedule-tune last/JobTime -> JobTime:
+  start -> none:
+    if not is-running:
+      last-before-run_ = scheduler-ran-last_
+      has-synchronized_ = false
+      is-interrupted_ = false
+    super
+
+  schedule-tune last/JobTime -> JobTime?:
     // If we got abruptly stopped by a request to go offline, we
     // treat it as if we didn't get a chance to run in the first
     // place. This makes us eager to re-try once we're allowed
-    // to go online again.
-    if control-level-offline_ > 0: return last
+    // to go online again. The request might have ended already, so
+    // the current level doesn't tell why we were stopped.
+    if is-interrupted_ and not has-synchronized_: return last-before-run_
     // Allow the synchronization job to start early, thus pulling
     // the effective minimum offline period down towards zero. As
     // long as the jitter duration is larger than OFFLINE_MINIMUM
@@ -385,7 +403,9 @@ class SynchronizeJob extends TaskJob:
         backoff-us += Duration.MICROSECONDS-PER-SECOND
     finally:
       if is-firmware-upgrade-pending_:
-        exception := catch: firmware.upgrade
+        // A request to go offline cancels this task. The new firmware must be
+        // started nevertheless, as we would download it again otherwise.
+        exception := catch: critical-do: firmware.upgrade
         logger_.error "firmware update: rebooting to apply update failed" --tags={"error": exception}
       if is-firmware-validation-pending_:
         logger_.error "firmware update: rejected after failing to connect or validate"
@@ -591,9 +611,11 @@ class SynchronizeJob extends TaskJob:
     // the broker.
     transition-to_ STATE-SYNCHRONIZED
 
+    has-synchronized_ = true
     // Keep track of the last time we succesfully synchronized.
     device_.synchronized-last-us-update Time.monotonic-us
-    watchdog_.feed
+    // Without a watchdog the device still works. See the constructor.
+    if watchdog_: watchdog_.feed
 
     // Go back to being connected to the broker. Having just
     // synchronized gives us confidence to run more jobs, so let
@@ -749,6 +771,7 @@ class SynchronizeJob extends TaskJob:
     // may not understand it before we've completed the firmware update.
     firmware-from := current-state["firmware"]
     if firmware-from != firmware-to:
+      has-synchronized_ = false
       transition-to_ STATE-PROCESSING-FIRMWARE
       logger_.info "firmware update" --tags={"from": firmware-from, "to": firmware-to}
       report-state-if-changed broker-connection --goal-state=new-goal-state
@@ -770,6 +793,7 @@ class SynchronizeJob extends TaskJob:
       // No changes. All good.
       return
 
+    has-synchronized_ = false
     transition-to_ STATE-PROCESSING-GOAL
     logger_.info "updating" --tags={"changes": Modification.stringify modification}
     report-state-if-changed broker-connection --goal-state=new-goal-state
@@ -832,8 +856,7 @@ class SynchronizeJob extends TaskJob:
 
   handle-container-install_ goal/Goal name/string id/Uuid description/Map -> none:
     if job := containers_.create --name=name --id=id --description=description --state=null:
-      device_.state-container-install-or-update name description
-      containers_.install job
+      install-container_ job description
       return
 
     goal.add-pending-step:: | broker-connection/BrokerConnection |
@@ -846,8 +869,15 @@ class SynchronizeJob extends TaskJob:
             --description=description
             --reader=reader
             --state=null
-        device_.state-container-install-or-update name description
-        containers_.install job
+        install-container_ job description
+
+  install-container_ job/ContainerJob description/Map -> none:
+    // The synchronization can be canceled at any time, for example because a
+    // container wants to go offline. A container that is only in the state would
+    // count as installed, but wouldn't run before the next restart.
+    critical-do:
+      device_.state-container-install-or-update job.name description
+      containers_.install job
 
   handle-container-uninstall_ name/string -> none:
     job/ContainerJob? := containers_.get --name=name
