@@ -192,6 +192,7 @@ class SynchronizeJob extends TaskJob:
   // that case we go back to the time of the run before it.
   last-before-run_/JobTime? := null
   has-synchronized_/bool := false
+  is-interrupted_/bool := false
 
   storage_/Storage
   watchdog-client_/WatchdogServiceClient?
@@ -286,6 +287,9 @@ class SynchronizeJob extends TaskJob:
         if control-level-offline_ == 1:
           logger_.info "request to run offline - start"
           stop-watchdog_ watchdog_
+          // The request may have ended while we waited for the watchdog.
+          if control-level-offline_ == 0: return
+          is-interrupted_ = true
           stop
 
   runlevel -> int:
@@ -317,14 +321,16 @@ class SynchronizeJob extends TaskJob:
     if not is-running:
       last-before-run_ = scheduler-ran-last_
       has-synchronized_ = false
+      is-interrupted_ = false
     super
 
   schedule-tune last/JobTime -> JobTime?:
     // If we got abruptly stopped by a request to go offline, we
     // treat it as if we didn't get a chance to run in the first
     // place. This makes us eager to re-try once we're allowed
-    // to go online again.
-    if control-level-offline_ > 0 and not has-synchronized_: return last-before-run_
+    // to go online again. The request might have ended already, so
+    // the current level doesn't tell why we were stopped.
+    if is-interrupted_ and not has-synchronized_: return last-before-run_
     // Allow the synchronization job to start early, thus pulling
     // the effective minimum offline period down towards zero. As
     // long as the jitter duration is larger than OFFLINE_MINIMUM
@@ -765,6 +771,7 @@ class SynchronizeJob extends TaskJob:
     // may not understand it before we've completed the firmware update.
     firmware-from := current-state["firmware"]
     if firmware-from != firmware-to:
+      has-synchronized_ = false
       transition-to_ STATE-PROCESSING-FIRMWARE
       logger_.info "firmware update" --tags={"from": firmware-from, "to": firmware-to}
       report-state-if-changed broker-connection --goal-state=new-goal-state
@@ -786,6 +793,7 @@ class SynchronizeJob extends TaskJob:
       // No changes. All good.
       return
 
+    has-synchronized_ = false
     transition-to_ STATE-PROCESSING-GOAL
     logger_.info "updating" --tags={"changes": Modification.stringify modification}
     report-state-if-changed broker-connection --goal-state=new-goal-state

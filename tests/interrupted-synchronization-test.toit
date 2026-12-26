@@ -13,6 +13,7 @@ import artemis.service.storage show Storage
 import artemis.service.synchronize show SynchronizeJob
 import expect show *
 import log
+import monitor
 import system.base.firmware show FirmwareServiceProviderBase FirmwareWriter
 import system.containers
 import watchdog show Watchdog WatchdogServiceClient
@@ -45,6 +46,8 @@ main arguments:
   with-broker --args=arguments --type="http": | broker/TestBroker |
     test-install broker dog
     test-retry broker dog
+    test-short-request broker dog
+    test-interrupted-goal broker dog
     test-firmware-upgrade broker dog firmware-provider
     test-offline-requests broker dog watchdog-provider
 
@@ -135,12 +138,28 @@ create-device broker/TestBroker storage/Storage --apps/Map={:} -> Device:
   device.scheduler-job-states-update null
   return device
 
-create-synchronizer broker/TestBroker dog/Watchdog -> SynchronizeJob:
+/** A synchronizer that tells the test when it reaches a new state. */
+class ObservedSynchronizeJob extends SynchronizeJob:
+  on-state/Lambda? := null
+
+  constructor logger/log.Logger device/Device containers/ContainerManager broker/BrokerService
+      recovery-urls/List state/any --storage/Storage:
+    super logger device containers broker recovery-urls state --storage=storage
+
+  transition-to_ state/int -> none:
+    super state
+    if on-state: on-state.call state
+
+  transition-to-disconnected_ --error/Object? -> none:
+    super --error=error
+    if on-state: on-state.call SynchronizeJob.STATE-DISCONNECTED
+
+create-synchronizer broker/TestBroker dog/Watchdog -> ObservedSynchronizeJob:
   storage := Storage
   device := create-device broker storage
   scheduler := Scheduler log.default device --watchdog=dog
   scheduler.transition --runlevel=Job.RUNLEVEL-NORMAL
-  synchronizer := SynchronizeJob
+  synchronizer := ObservedSynchronizeJob
       log.default
       device
       ContainerManager log.default scheduler NullPinTriggerManager
@@ -181,6 +200,81 @@ test-retry broker/TestBroker dog/Watchdog:
   synchronizer.control --online --close
   now := JobTime.now
   expect (synchronizer.schedule now synchronizer.scheduler-ran-last_) > now + (Duration --m=50)
+
+/**
+Tests requests that end before the synchronization has stopped. This happens if the
+  container is stopped in the meantime.
+*/
+test-short-request broker/TestBroker dog/Watchdog:
+  synchronizer := create-synchronizer broker dog
+  previous := JobTime.now - (Duration --m=30)
+  synchronizer.scheduler-ran-last_ = previous
+
+  // The request ends while the watchdog is stopped. There is no reason to interrupt the
+  // synchronization anymore.
+  synchronizer.control --online
+  synchronizer.start
+  yield
+  task:: synchronizer.control --no-online --close
+  synchronizer.control --no-online
+  expect-equals 0 synchronizer.control-level-offline_
+  expect synchronizer.is-running
+  while not synchronizer.has-synchronized_: sleep --ms=10
+  synchronizer.stop
+  synchronizer.control --online --close
+
+  // The request ends while the synchronization is being stopped.
+  synchronizer.scheduler-ran-last_ = previous
+  is-closed := false
+  stopped := monitor.Latch
+  synchronizer.on-state = :: | state/int |
+    if state == SynchronizeJob.STATE-CONNECTING:
+      task::
+        synchronizer.control --no-online
+        stopped.set null
+    else if state == SynchronizeJob.STATE-DISCONNECTED and not is-closed:
+      is-closed = true
+      synchronizer.control --no-online --close
+  synchronizer.start
+  with-timeout --ms=20_000: stopped.get
+  expect is-closed
+  expect-not synchronizer.is-running
+  expect-equals previous.us synchronizer.scheduler-ran-last_.us
+
+/**
+Tests that a run counts as interrupted if it was working on a new goal, even if it has
+  synchronized before that.
+*/
+test-interrupted-goal broker/TestBroker dog/Watchdog:
+  synchronizer := create-synchronizer broker dog
+  device := synchronizer.device_
+  previous := JobTime.now - (Duration --m=30)
+  synchronizer.scheduler-ran-last_ = previous
+  synchronizer.control --online
+  synchronizer.start
+  while not synchronizer.has-synchronized_: sleep --ms=10
+  stopped := monitor.Latch
+  synchronizer.on-state = :: | state/int |
+    if state == SynchronizeJob.STATE-PROCESSING-GOAL:
+      synchronizer.on-state = null
+      task::
+        synchronizer.control --no-online
+        stopped.set null
+  (broker.backdoor as ToitHttpBackdoor).server.update-goal {
+    "_device_id": "$device.id",
+    "_goal": {
+      "firmware": "test-firmware",
+      "max-offline": 60 * 60,
+      "connections": [],
+      "apps": {
+        "new": { "id": "$random-uuid", "triggers": { "boot": 1 } },
+      },
+    },
+  }
+  with-timeout --ms=20_000: stopped.get
+  expect-equals previous.us synchronizer.scheduler-ran-last_.us
+  synchronizer.control --no-online --close
+  synchronizer.control --online --close
 
 test-firmware-upgrade broker/TestBroker dog/Watchdog provider/TestFirmwareProvider:
   synchronizer := create-synchronizer broker dog
