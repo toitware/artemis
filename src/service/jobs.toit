@@ -35,7 +35,13 @@ abstract class Job:
 
   abstract schedule now/JobTime last/JobTime? -> JobTime?
 
-  schedule-tune last/JobTime -> JobTime:
+  /**
+  Computes the time that counts as the last run of the job.
+
+  Called when the job has stopped. The $last time is when it was started.
+  Returns null if the job counts as not having run at all.
+  */
+  schedule-tune last/JobTime -> JobTime?:
     return last
 
   abstract start -> none
