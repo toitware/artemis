@@ -41,8 +41,12 @@ interface BrokerConnection:
     this class must be able to deal with continuous chunks.
 
   Depending on the implementation, there might be multiple calls to the block.
+
+  If the broker doesn't start to answer within the $response-timeout, throws
+    $DEADLINE-EXCEEDED-ERROR. The time that is spent in the block doesn't count, so
+    the block must limit the time it takes to read the data.
   */
-  fetch-firmware id/string --offset/int=0 [block] -> none
+  fetch-firmware id/string --offset/int=0 --response-timeout/Duration?=null [block] -> none
 
   /**
   Reports the state of the connected device.

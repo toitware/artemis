@@ -34,6 +34,13 @@ class Goal:
   goal-state/Map
   pending-steps_/Deque? := null
 
+  /**
+  Whether the firmware must be updated to the one of the $goal-state.
+
+  Nothing else of the goal is applied before that.
+  */
+  needs-firmware-update/bool := false
+
   constructor .goal-state:
 
   has-pending-steps -> bool:
@@ -142,6 +149,19 @@ class SynchronizeJob extends TaskJob:
   // to produce more bits.
   static TIMEOUT-SYNCHRONIZE-STEP ::= Duration --m=3
 
+  // Downloading a firmware can take much longer than the other
+  // steps, but as long as data arrives there is no reason to
+  // give up. A TLS record (up to 16KB) only becomes available
+  // when all of it has arrived, so with a block timeout of a
+  // minute the connection must deliver around 300 bytes/s. The
+  // total limit fits to that. It ends the download if a server
+  // or network only trickles data, because the other containers
+  // don't run in the meantime. It must be shorter than the
+  // watchdog timeout; see $start-watchdog_.
+  static TIMEOUT-FIRMWARE-RESPONSE ::= Duration --m=3
+  static TIMEOUT-FIRMWARE-BLOCK    ::= Duration --m=1
+  static TIMEOUT-FIRMWARE-TOTAL    ::= Duration --h=1
+
   // We require the check-in to be reasonably fast. We don't
   // want to waste too much time waiting for it.
   static TIMEOUT-CHECK-IN ::= Duration --s=20
@@ -178,6 +198,11 @@ class SynchronizeJob extends TaskJob:
   safe-mode_/bool
   state_/int := STATE-DISCONNECTED
 
+  step-timeout_/Duration
+  firmware-response-timeout_/Duration
+  firmware-block-timeout_/Duration
+  firmware-total-timeout_/Duration
+
   is-firmware-validation-pending_/bool := ?
   is-firmware-upgrade-pending_/bool := false
 
@@ -200,7 +225,15 @@ class SynchronizeJob extends TaskJob:
       .recovery-urls_
       saved-state/any
       --storage/Storage
-      --ntp/NtpRequest?=null:
+      --ntp/NtpRequest?=null
+      --step-timeout/Duration=TIMEOUT-SYNCHRONIZE-STEP
+      --firmware-response-timeout/Duration=TIMEOUT-FIRMWARE-RESPONSE
+      --firmware-block-timeout/Duration=TIMEOUT-FIRMWARE-BLOCK
+      --firmware-total-timeout/Duration=TIMEOUT-FIRMWARE-TOTAL:
+    step-timeout_ = step-timeout
+    firmware-response-timeout_ = firmware-response-timeout
+    firmware-block-timeout_ = firmware-block-timeout
+    firmware-total-timeout_ = firmware-total-timeout
     logger_ = logger.with-name NAME
     ntp_ = ntp
     max-offline := device_.max-offline
@@ -461,13 +494,19 @@ class SynchronizeJob extends TaskJob:
     try:
       goal/Goal? := null
       while true:
-        with-timeout TIMEOUT-SYNCHRONIZE-STEP:
+        if goal and goal.needs-firmware-update:
+          // This step has its own timeouts.
+          handle-firmware-update_ broker-connection goal
+          // Handling the firmware update always throws an exception. We
+          // shouldn't get here.
+          unreachable
+        with-timeout step-timeout_:
           if ntp_ and ntp_.schedule-now:
             ntp_.run network logger_
             continue
           goal = synchronize-step_ broker-connection goal
           if goal:
-            assert: goal.has-pending-steps
+            assert: goal.needs-firmware-update or goal.has-pending-steps
             continue
           // We are now synchronized. We cannot get here in safe mode, because
           // we reboot just after synchronizing in that case.
@@ -536,7 +575,7 @@ class SynchronizeJob extends TaskJob:
     // We only handle pending steps when we're done handling the other
     // updates. This means that we prioritize firmware updates and
     // state changes over dealing with any pending steps.
-    if goal.has-pending-steps: return goal
+    if goal.needs-firmware-update or goal.has-pending-steps: return goal
 
     // We have successfully finished processing the new goal state
     // and any pending steps. Inform the broker.
@@ -752,10 +791,10 @@ class SynchronizeJob extends TaskJob:
       transition-to_ STATE-PROCESSING-FIRMWARE
       logger_.info "firmware update" --tags={"from": firmware-from, "to": firmware-to}
       report-state-if-changed broker-connection --goal-state=new-goal-state
-      handle-firmware-update_ broker-connection firmware-to
-      // Handling the firmware update always throws an exception. We
-      // shouldn't get here.
-      unreachable
+      // The update isn't done here, because it can take longer than a
+      // step is allowed to.
+      goal.needs-firmware-update = true
+      return
 
     if device_.firmware-state["firmware"] != firmware-to:
       assert: firmware-from == firmware-to
@@ -870,7 +909,8 @@ class SynchronizeJob extends TaskJob:
     device_.state-set-max-offline max-offline
     status-limit-us_ = compute-status-limit-us_ max-offline
 
-  handle-firmware-update_ broker-connection/BrokerConnection new/string -> none:
+  handle-firmware-update_ broker-connection/BrokerConnection goal/Goal -> none:
+    new/string := goal.goal-state["firmware"]
     storage_.ram-store RAM-FIRMWARE-IS-CLEAN-KEY null  // Not necessarily clean anymore.
     if is-firmware-validation-pending_: throw "firmware update: cannot update unvalidated"
     runlevel := scheduler_.runlevel
@@ -880,11 +920,16 @@ class SynchronizeJob extends TaskJob:
       // using critical mode for firmware updates, but if we were to
       // change this, we shouldn't increase the runlevel here.
       scheduler_.transition --runlevel=Job.RUNLEVEL-CRITICAL
-      firmware-update logger_ broker-connection --device=device_ --new=new
+      firmware-update logger_ broker-connection
+          --device=device_
+          --new=new
+          --response-timeout=firmware-response-timeout_
+          --block-timeout=firmware-block-timeout_
+          --total-timeout=firmware-total-timeout_
       is-firmware-upgrade-pending_ = true
       transition-to_ STATE-CONNECTED-TO-BROKER
       device_.state-firmware-update new
-      report-state-if-changed broker-connection
+      with-timeout step-timeout_: report-state-if-changed broker-connection
       logger_.info "firmware update: rebooting to apply update"
       // We throw an exception to complete the firmware upgrade, because
       // we really want to tear down the broker connection and network
