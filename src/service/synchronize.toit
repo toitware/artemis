@@ -135,6 +135,15 @@ class SynchronizeJob extends TaskJob:
   static TIMEOUT-BROKER-CONNECT ::= Duration --m=1
   static TIMEOUT-BROKER-CLOSE   ::= Duration --s=30
 
+  // A new firmware that can't connect to the broker is rolled
+  // back, and must be downloaded again. It gets more time, so
+  // that a short outage of the network or the broker doesn't
+  // lead to that. An attempt that has started isn't interrupted,
+  // so the rollback can happen later, but always before the
+  // watchdog triggers. If the firmware crashes or hangs, the
+  // restart leads to a rollback right away.
+  static TIMEOUT-FIRMWARE-VALIDATION ::= Duration --m=10
+
   // We allow each step in the synchronization process to
   // only take a specified amount of time. If it takes
   // more time than that we run the risk of waiting for
@@ -178,6 +187,7 @@ class SynchronizeJob extends TaskJob:
   safe-mode_/bool
   state_/int := STATE-DISCONNECTED
 
+  validation-timeout_/Duration
   is-firmware-validation-pending_/bool := ?
   is-firmware-upgrade-pending_/bool := false
 
@@ -200,7 +210,9 @@ class SynchronizeJob extends TaskJob:
       .recovery-urls_
       saved-state/any
       --storage/Storage
-      --ntp/NtpRequest?=null:
+      --ntp/NtpRequest?=null
+      --validation-timeout/Duration=TIMEOUT-FIRMWARE-VALIDATION:
+    validation-timeout_ = validation-timeout
     logger_ = logger.with-name NAME
     ntp_ = ntp
     max-offline := device_.max-offline
@@ -370,9 +382,14 @@ class SynchronizeJob extends TaskJob:
         certificates-are-installed_ = true
       // TODO(kasper): Should the limit be higher in safe mode?
       start-us := Time.monotonic-us
-      limit-us := start-us + TIMEOUT-BROKER-CONNECT.in-us
+      limit := is-firmware-validation-pending_ ? validation-timeout_ : TIMEOUT-BROKER-CONNECT
+      limit-us := start-us + limit.in-us
       backoff-us := 0
-      while not connect-network_:
+      while true:
+        done := connect-network_
+        // Until a new firmware is validated, every failure is worth another
+        // attempt. For example, we might not even have found a network.
+        if done and not is-firmware-validation-pending_: break
         // If we didn't manage to connect to the broker, we
         // try to connect again. The next time, due to the
         // quarantining, we might pick a different network.
