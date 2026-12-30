@@ -39,6 +39,8 @@ class Scheduler:
             watchdog_.feed
             // Wake up right away instead of waiting for the next job.
             return JobTime.now
+          // Stopping the jobs may have taken a part of the watchdog's time.
+          watchdog_.feed
           signal_.wait JobTime.now + MAX-WAIT-DURATION
           continue
 
