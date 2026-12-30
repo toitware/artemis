@@ -49,6 +49,9 @@ main:
     :: test-repair-all-read,
     :: test-repair-sn-wraparound,
     :: test-repair-on-ack,
+    :: test-repair-interrupted-append,
+    :: test-repair-interrupted-commit,
+    :: test-repair-interrupted-acknowledge,
 
     :: test-invalid-page-start,
     :: test-invalid-write-offset,
@@ -376,15 +379,15 @@ test-read-page peek-order/List:
         expect-equals last-sn sn
 
 test-valid-w-corrupt:
-  // Corrupt write page (contains garbage at end).
-  test-valid-w-corrupt #[0x80, 0x01, 0xff, 0x80]
-  test-valid-w-corrupt #[0x80, 0x02, 0xff, 0xfe]
-  test-valid-w-corrupt #[0x80, 0x03, 0xff, 0x80, 0x04]
-  test-valid-w-corrupt #[0x80, 0x05, 0xff, 0xfe, 0x06]
+  // Write page with garbage after the last entry.
+  test-valid-w-corrupt #[0x80, 0x01, 0xff, 0x80] #[0x40]
+  test-valid-w-corrupt #[0x80, 0x02, 0xff, 0xfe] #[0x80]
+  test-valid-w-corrupt #[0x80, 0x03, 0xff, 0x80, 0x04] #[0xc0]
+  test-valid-w-corrupt #[0x80, 0x05, 0xff, 0xfe, 0x06] #[0x40]
 
-test-valid-w-corrupt write-page-bytes/ByteArray:
+test-valid-w-corrupt write-page-bytes/ByteArray entry/ByteArray:
   // Joined RW, uncommitted.
-  flashlog-0 := TestFlashLog.construct --repair --read-page=4096 --write-page=4096 [
+  flashlog-0 := TestFlashLog.construct --no-repair --read-page=4096 --write-page=4096 [
     { "sn": 4, "entries": [ #[9, 8, 7] ], "state": "acked" },
     { "sn": 5, "bytes": write-page-bytes, "state": "uncommitted" },
   ]
@@ -392,46 +395,44 @@ test-valid-w-corrupt write-page-bytes/ByteArray:
   expect-equals 4096 flashlog-0.write-page_
   flashlog-0.append #[1, 2, 3]
   expect-structural-equals
-      [ #[1, 2, 3] ]
+      [ entry, #[1, 2, 3] ]
       read-all flashlog-0 --expected-first-sn=4 + 1
 
   // Joined RW, committed.
-  flashlog-1 := TestFlashLog.construct --repair --read-page=0 --write-page=0 [
+  flashlog-1 := TestFlashLog.construct --no-repair --read-page=0 --write-page=0 [
     { "sn": 5, "bytes": write-page-bytes },
     {:}
   ]
   expect-equals 0 flashlog-1.read-page_
   expect-equals 0 flashlog-1.write-page_
-  expect-not flashlog-1.has-more  // Should have been reset.
   flashlog-1.append #[1, 2, 3]
   expect-structural-equals
-      [ #[1, 2, 3] ]
-      read-all flashlog-1 --expected-first-sn=5 + 1
+      [ entry, #[1, 2, 3] ]
+      read-all flashlog-1 --expected-first-sn=5
 
   // Split RW, uncommitted.
-  flashlog-2 := TestFlashLog.construct --repair --read-page=0 --write-page=4096 [
+  flashlog-2 := TestFlashLog.construct --no-repair --read-page=0 --write-page=4096 [
     { "sn": 9, "entries": [ #[1, 2], #[9] ] },
     { "sn": 11, "bytes": write-page-bytes, "state": "uncommitted" },
   ]
   expect-equals 0 flashlog-2.read-page_
   expect-equals 4096 flashlog-2.write-page_
   expect-structural-equals
-      [ #[1, 2], #[9] ]
+      [ #[1, 2], #[9], entry ]
       read-all flashlog-2 --expected-first-sn=9
 
   // Split RW, committed.
-  flashlog-3 := TestFlashLog.construct --repair --read-page=4096 --write-page=8192 [
+  flashlog-3 := TestFlashLog.construct --no-repair --read-page=4096 --write-page=8192 [
     {:},
     { "sn": 7, "entries": [ #[1, 2] ]},
     { "sn": 8, "bytes": write-page-bytes },
   ]
-  expect-equals 0 flashlog-3.read-page_   // Repaired by resetting.
-  expect-equals 0 flashlog-3.write-page_  // Repaired by resetting.
-  expect-not flashlog-3.has-more  // Should have been reset.
+  expect-equals 4096 flashlog-3.read-page_
+  expect-equals 8192 flashlog-3.write-page_
   flashlog-3.append #[7, 8, 9]
   expect-structural-equals
-      [ #[7, 8, 9] ]
-      read-all flashlog-3 --expected-first-sn=8 + 1
+      [ #[1, 2], entry, #[7, 8, 9] ]
+      read-all flashlog-3 --expected-first-sn=7
 
 test-valid-joined-rw-committed:
   flashlog-0 := TestFlashLog.construct --repair --read-page=0 --write-page=0 [
@@ -895,10 +896,9 @@ test-repair-corrupt-uncommitted-page:
   // is corrupt and ignore it.
   flashlog-3 := TestFlashLog.construct --reset --repair [
     { "sn": 4, "entries": [ input[0] ] },
-    // Uncommitted, corrupt page (count isn't cleared).
+    // Interrupted commit (not all bits of the count and the checksum are written).
     { "sn": 5, "entries": [ input[1] ], "count": 0xfeff, "checksum": 0xffff_ffff },
   ]
-  flashlog-3.append input[1]
   validate-round-trip flashlog-3 input --no-append
 
   // We need to reset the log here. Otherwise, we will not repair
@@ -906,19 +906,22 @@ test-repair-corrupt-uncommitted-page:
   // is corrupt and ignore it.
   flashlog-4 := TestFlashLog.construct --reset --repair [
     { "sn": 4, "entries": [ input[0] ] },
-    // Uncommitted, corrupt page (checksum isn't cleared).
-    { "sn": 5, "entries": [ input[1] ], "count": 0xffff, "checksum": 0xffff_feff },
+    // Uncommitted, corrupt page (wrong checksum).
+    { "sn": 5, "entries": [ input[1] ], "count": 0xffff, "checksum": 0 },
   ]
   flashlog-4.append input[1]
   validate-round-trip flashlog-4 input --no-append
 
   flashlog-5 := TestFlashLog.construct --repair [
     { "sn": 4, "entries": [ input[0] ] },
-    // Uncommitted, corrupt page (contains garbage at end).
+    // Uncommitted page with garbage after the last entry.
     { "sn": 5, "bytes": #[0x80, 0x00, 0xff, 0xfe], "state": "uncommitted" },
+    {:},
   ]
   flashlog-5.append input[1]
-  validate-round-trip flashlog-5 input --no-append
+  expect-structural-equals
+      [ input[0], #[0], input[1] ]
+      read-all flashlog-5 --expected-first-sn=4
 
 test-repair-full-uncommitted-page:
   flashlog := TestFlashLog.construct --repair [
@@ -1022,6 +1025,77 @@ test-repair-on-ack:
   expect-structural-equals
       [ #[5], #[7, 9] ]
       read-all flashlog-2 --expected-first-sn=40
+
+test-repair-interrupted-append:
+  entries := [ #[1, 2, 3], #[4, 5] ]
+  encoded := #[0x81, 0x08, 0x18, 0x00, 0x84, 0x14, 0x00]
+  // The first byte of an entry is written last.
+  [ #[0xff, 0x04], #[0xff, 0x04, 0x0c, 0x00], #[0xff, 0xff, 0xff, 0xfd] ].do: | garbage/ByteArray |
+    // The interrupted entry follows others in the same page.
+    flashlog := TestFlashLog.construct --reset --repair [
+      { "sn": 4, "entries": [ #[7] ], "state": "acked" },
+      { "sn": 5, "bytes": encoded + garbage, "state": "uncommitted" },
+    ]
+    flashlog.append #[6, 7, 8]
+    expect-structural-equals
+        entries + [ #[6, 7, 8] ]
+        read-all flashlog --expected-first-sn=5
+
+    // The interrupted entry is the first one of its page.
+    flashlog = TestFlashLog.construct --reset --repair [
+      { "sn": 5, "entries": entries },
+      { "sn": 7, "bytes": garbage, "state": "uncommitted" },
+      {:},
+    ]
+    flashlog.append #[6, 7, 8]
+    expect-structural-equals
+        entries + [ #[6, 7, 8] ]
+        read-all flashlog --expected-first-sn=5
+
+test-repair-interrupted-commit:
+  entries := [ #[1, 2, 3], #[4, 5] ]
+  offset := FlashLog.HEADER-CHECKSUM-OFFSET_
+  header-size := FlashLog.HEADER-SIZE_ - offset
+  // Get the checksum and the count of the committed page.
+  committed := TestFlashLog.construct --reset --repair [
+    { "sn": 5, "entries": entries },
+    {:},
+  ]
+  header := ByteArray header-size
+  committed.region_.read --from=offset header
+
+  for written := 1; written <= header-size; written++:
+    // The last byte is only partially written.
+    [0x00, 0x0f, 0xaa, 0xff].do: | missing/int |
+      flashlog := TestFlashLog.construct --reset --repair [
+        { "sn": 5, "entries": entries, "state": "uncommitted" },
+        { "sn": 4, "entries": [ #[7] ], "state": "acked" },
+      ]
+      partial := header[..written].copy
+      partial[written - 1] |= missing
+      flashlog.region_.write --at=offset partial
+      flashlog.reset
+      flashlog.append #[6, 7, 8]
+      expect-structural-equals
+          entries + [ #[6, 7, 8] ]
+          read-all flashlog --expected-first-sn=5
+      flashlog.close
+
+test-repair-interrupted-acknowledge:
+  // Clearing the count (3) was interrupted.
+  [ 1, 2 ].do: | count/int |
+    flashlog := TestFlashLog.construct --reset --repair [
+      { "sn": 5, "entries": [ #[1], #[2], #[3] ] },
+      { "sn": 8, "entries": [ #[4], #[5] ], "state": "uncommitted" },
+      {:},
+    ]
+    flashlog.region_.write --at=FlashLog.HEADER-COUNT-OFFSET_ #[count, 0]
+    flashlog.reset
+    flashlog.append #[6, 7, 8]
+    expect-structural-equals
+        [ #[4], #[5], #[6, 7, 8] ]
+        read-all flashlog --expected-first-sn=8
+    flashlog.close
 
 test-invalid-page-start:
   [ -4096, -1, 1, 4000, 4097, 8191, 8192, 12288, 12289 ].do:
@@ -1315,6 +1389,8 @@ class TestFlashLog extends FlashLog:
         LITTLE-ENDIAN.put-uint16 buffer FlashLog.HEADER-COUNT-OFFSET_ 0xffff
         crc32.add buffer
         checksum = crc32.get-as-int
+        // A page with random contents must not look like an interrupted commit.
+        if not write-count: checksum ^= 0xffff_ffff
 
       LITTLE-ENDIAN.put-uint32 buffer 0 checksum
       region.write --at=(index * page-size + FlashLog.HEADER-CHECKSUM-OFFSET_) buffer[..4]
