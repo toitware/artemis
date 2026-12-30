@@ -49,22 +49,29 @@ class ContainerManager:
       is-bundled := image.name != null
       if is-bundled: images-bundled_.add image.id
 
-  load state/Map saved-states/Map -> none:
-    apps := state.get "apps" --if-absent=: return
+  /**
+  Loads the containers of the given $state.
+
+  Returns the names of the containers that can't run, because their images
+    aren't in the flash.
+  */
+  load state/Map saved-states/Map -> List:
+    missing := []
+    apps := state.get "apps" --if-absent=: return missing
     apps.do: | name description |
       id/Uuid? := null
       catch: id = Uuid.parse (description.get ContainerJob.KEY-ID)
       if not id: continue.do
       job := create --name=name --id=id --description=description --state=(saved-states.get name)
-      // TODO(kasper): We should be able to find all container
-      // images used by the current state in flash, so it isn't
-      // very clear how we should handle it if we cannot. Should
-      // we drop such an app from the current state? Seems like
-      // the right thing to do.
       if job:
         if job.has-boot-trigger:
           job.trigger (Trigger.encode Trigger.KIND-BOOT)
         add_ job --message="load"
+      else:
+        // The device lost power after the image was uninstalled and before
+        // the state was stored, or the image was damaged.
+        logger_.warn "image not found" --tags={"name": name, "id": id}
+        missing.add name
 
     // Mark containers that are needed by connections as required.
     // TODO(florian): should required containers be started on-demand?
@@ -77,6 +84,7 @@ class ContainerManager:
           if job: job.is-required_ = true
 
     pin-trigger-manager_.start jobs_.values --scheduler=scheduler_ --logger=logger_
+    return missing
 
   setup-deep-sleep-triggers:
     non-delayed-jobs := jobs_.values.filter: | job/Job | job.scheduler-delayed-until_ == null

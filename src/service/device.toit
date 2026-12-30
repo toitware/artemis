@@ -157,6 +157,19 @@ class Device:
     simplify-and-store_
 
   /**
+  Removes the containers with the given $names from the current state, because their
+    images aren't on the device.
+
+  The synchronizer then installs them again if they are still part of the goal.
+    The change isn't stored, since it is detected again after a restart.
+  */
+  state-containers-missing names/List -> none:
+    state := current-state-modifiable_
+    apps := state["apps"]
+    names.do: apps.remove it
+    if apps.is-empty: state.remove "apps"
+
+  /**
   Adds or updates the container with the given $name and $description in the current state.
   */
   state-container-install-or-update name/string description/Map:
