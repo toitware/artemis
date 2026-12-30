@@ -157,7 +157,7 @@ class ArtemisServiceProvider extends ChannelServiceProvider
 
   reboot --safe-mode/bool -> none:
     if safe-mode: device_.safe-mode-update true
-    scheduler_.transition --runlevel=Job.RUNLEVEL-STOP
+    scheduler_.reboot
 
   synchronized-last-us -> int?:
     return device_.synchronized-last-us
