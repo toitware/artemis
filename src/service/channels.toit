@@ -1,5 +1,6 @@
 // Copyright (C) 2023 Toitware ApS. All rights reserved.
 
+import monitor
 import system.services show ServiceHandler ServiceResource ServiceProvider
 import system.storage
 
@@ -9,19 +10,33 @@ import artemis-pkg.api
 flashlogs_ ::= {:}
 receivers_ ::= {}
 
+/**
+Protects $flashlogs_ and $receivers_ while a channel is opened or closed.
+
+Opening and closing the region of a channel lets other tasks run. Containers often
+  open the same channel at the same time, for example when the device boots.
+*/
+channels-mutex_/monitor.Mutex ::= monitor.Mutex
+
 class ChannelResource extends ServiceResource:
   topic/string
   receive/bool
   log_/FlashLog? := ?
 
   constructor provider/ServiceProvider client/int --.topic --.receive --capacity/int?:
-    if receive and receivers_.contains topic: throw "ALREADY_IN_USE"
-    log_ = flashlogs_.get topic --init=:
-      path := "toit.io/channel/$topic"
-      FlashLog (storage.Region.open --flash path --capacity=capacity)
-    if receive: receivers_.add topic
-    log_.acquire
+    log_ = open-log_ topic --receive=receive --capacity=capacity
     super provider client
+
+  static open-log_ topic/string --receive/bool --capacity/int? -> FlashLog:
+    channels-mutex_.do:
+      if receive and receivers_.contains topic: throw "ALREADY_IN_USE"
+      log/FlashLog := flashlogs_.get topic --init=:
+        path := "toit.io/channel/$topic"
+        FlashLog (storage.Region.open --flash path --capacity=capacity)
+      if receive: receivers_.add topic
+      log.acquire
+      return log
+    unreachable
 
   capacity -> int:
     return log_.capacity
@@ -47,8 +62,10 @@ class ChannelResource extends ServiceResource:
     log := log_
     if not log: return
     log_ = null
-    if receive: receivers_.remove topic
-    if log.release == 0: flashlogs_.remove topic
+    critical-do --no-respect-deadline:
+      channels-mutex_.do:
+        if receive: receivers_.remove topic
+        if log.release == 0: flashlogs_.remove topic
 
 class ChannelServiceProvider extends ServiceProvider
     implements ServiceHandler:
