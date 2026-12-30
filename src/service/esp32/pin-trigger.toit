@@ -153,6 +153,18 @@ class PinTriggerManagerEsp32 implements PinTriggerManager:
     watch_ job
 
   /**
+  Removes the given $job from this manager.
+
+  Closes the watchers that aren't needed anymore, so that other containers
+    can use the pins.
+  Does nothing if the $job is not known to this manager.
+  */
+  remove-job job/ContainerJob -> none:
+    if not watched-jobs_.contains job.name: return
+    watched-jobs_.remove job.name
+    update_
+
+  /**
   Rearms the watchers for the given $job if it has pin triggers.
   */
   rearm-job job/ContainerJob -> none:
