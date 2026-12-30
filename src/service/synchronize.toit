@@ -146,6 +146,10 @@ class SynchronizeJob extends TaskJob:
   // want to waste too much time waiting for it.
   static TIMEOUT-CHECK-IN ::= Duration --s=20
 
+  // A recovery server that accepts connections, but never
+  // answers, must not keep us from trying the broker.
+  static TIMEOUT-RECOVERY-QUERY ::= Duration --m=1
+
   // The watchdog creation should always work, but just in
   // case we have a timeout for it.
   static TIMEOUT-WATCHDOG-CREATION-MS ::= 1_000
@@ -649,24 +653,28 @@ class SynchronizeJob extends TaskJob:
     device_.recovery-last-us-update now
     return broker
 
-  query-recovery-url --network/net.Client --url/string -> BrokerService?:
+  query-recovery-url -> BrokerService?
+      --network/net.Client
+      --url/string
+      --timeout/Duration=TIMEOUT-RECOVERY-QUERY:
     exception := catch:
-      client := http.Client network
-      try:
-        response := client.get --uri=url
-        status := response.status-code
-        if status != http.STATUS-OK:
-          logger_.warn "recovery query failed" --tags={"url": url, "status": status}
-          return null
-        config := ServerConfig.from-json "broker" (json.decode-stream response.body)
-            --der-deserializer=: unreachable
-        broker-host := config is ServerConfigHttp
-            ? (config as ServerConfigHttp).host
-            : null
-        logger_.info "recovery query succeeded" --tags={"url": url, "broker": broker-host}
-        return BrokerService logger_ config
-      finally:
-        client.close
+      with-timeout timeout:
+        client := http.Client network
+        try:
+          response := client.get --uri=url
+          status := response.status-code
+          if status != http.STATUS-OK:
+            logger_.warn "recovery query failed" --tags={"url": url, "status": status}
+            return null
+          config := ServerConfig.from-json "broker" (json.decode-stream response.body)
+              --der-deserializer=: unreachable
+          broker-host := config is ServerConfigHttp
+              ? (config as ServerConfigHttp).host
+              : null
+          logger_.info "recovery query succeeded" --tags={"url": url, "broker": broker-host}
+          return BrokerService logger_ config
+        finally:
+          client.close
     logger_.warn "recovery query failed" --tags={"url": url, "error": exception}
     return null
 
