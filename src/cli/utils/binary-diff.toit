@@ -1004,7 +1004,7 @@ class BuildingDiffZero_ extends Action:
     return base-compare_ other
 
   rough-hash-code -> int:
-    hash := unordered-diff-hash_ data-count
+    hash := unordered-diff-hash_ data-count-category
     hash += data-count-category
     return hash
 

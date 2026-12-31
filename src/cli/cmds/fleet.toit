@@ -890,7 +890,7 @@ group-update invocation/Invocation:
         old-pod-reference/PodReference := fleet-file.group-pods[group]
         pod-reference = old-pod-reference.with --tag=tag
 
-      if not force:
+      if pod-reference and not force:
         if not fleet.pod-exists pod-reference:
           ui.abort "Pod '$pod-reference' does not exist."
 

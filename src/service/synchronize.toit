@@ -34,6 +34,13 @@ class Goal:
   goal-state/Map
   pending-steps_/Deque? := null
 
+  /**
+  Whether the firmware must be updated to the one of the $goal-state.
+
+  Nothing else of the goal is applied before that.
+  */
+  needs-firmware-update/bool := false
+
   constructor .goal-state:
 
   has-pending-steps -> bool:
@@ -151,9 +158,26 @@ class SynchronizeJob extends TaskJob:
   // to produce more bits.
   static TIMEOUT-SYNCHRONIZE-STEP ::= Duration --m=3
 
+  // Downloading a firmware can take much longer than the other
+  // steps, but as long as data arrives there is no reason to
+  // give up. A TLS record (up to 16KB) only becomes available
+  // when all of it has arrived, so with a block timeout of a
+  // minute the connection must deliver around 300 bytes/s. The
+  // total limit fits to that. It ends the download if a server
+  // or network only trickles data, because the other containers
+  // don't run in the meantime. It must be shorter than the
+  // watchdog timeout; see $start-watchdog_.
+  static TIMEOUT-FIRMWARE-RESPONSE ::= Duration --m=3
+  static TIMEOUT-FIRMWARE-BLOCK    ::= Duration --m=1
+  static TIMEOUT-FIRMWARE-TOTAL    ::= Duration --h=1
+
   // We require the check-in to be reasonably fast. We don't
   // want to waste too much time waiting for it.
   static TIMEOUT-CHECK-IN ::= Duration --s=20
+
+  // A recovery server that accepts connections, but never
+  // answers, must not keep us from trying the broker.
+  static TIMEOUT-RECOVERY-QUERY ::= Duration --m=1
 
   // The watchdog creation should always work, but just in
   // case we have a timeout for it.
@@ -187,7 +211,12 @@ class SynchronizeJob extends TaskJob:
   safe-mode_/bool
   state_/int := STATE-DISCONNECTED
 
+  step-timeout_/Duration
+  firmware-response-timeout_/Duration
+  firmware-block-timeout_/Duration
+  firmware-total-timeout_/Duration
   validation-timeout_/Duration
+
   is-firmware-validation-pending_/bool := ?
   is-firmware-upgrade-pending_/bool := false
 
@@ -211,7 +240,15 @@ class SynchronizeJob extends TaskJob:
       saved-state/any
       --storage/Storage
       --ntp/NtpRequest?=null
+      --step-timeout/Duration=TIMEOUT-SYNCHRONIZE-STEP
+      --firmware-response-timeout/Duration=TIMEOUT-FIRMWARE-RESPONSE
+      --firmware-block-timeout/Duration=TIMEOUT-FIRMWARE-BLOCK
+      --firmware-total-timeout/Duration=TIMEOUT-FIRMWARE-TOTAL
       --validation-timeout/Duration=TIMEOUT-FIRMWARE-VALIDATION:
+    step-timeout_ = step-timeout
+    firmware-response-timeout_ = firmware-response-timeout
+    firmware-block-timeout_ = firmware-block-timeout
+    firmware-total-timeout_ = firmware-total-timeout
     validation-timeout_ = validation-timeout
     logger_ = logger.with-name NAME
     ntp_ = ntp
@@ -268,7 +305,7 @@ class SynchronizeJob extends TaskJob:
         // If we're no longer forced to stay offline, we may be
         // able to run the synchronization job now.
         control-level-offline_--
-        if control-level-online_ == 0:
+        if control-level-offline_ == 0:
           logger_.info "request to run offline - stop"
           scheduler_.on-job-updated
     else:
@@ -371,8 +408,10 @@ class SynchronizeJob extends TaskJob:
         // really prefer running containers marked critical.
         if status == STATUS-RED and (random 100) < 15:
           runlevel = Job.RUNLEVEL-CRITICAL
+    if runlevel == Job.RUNLEVEL-STOP:
+      scheduler_.reboot
+      return
     scheduler_.transition --runlevel=runlevel
-    assert: runlevel != Job.RUNLEVEL-STOP  // Stop does not return.
 
     try:
       // If we haven't already installed the common certificates,
@@ -408,11 +447,11 @@ class SynchronizeJob extends TaskJob:
         logger_.error "firmware update: rejected after failing to connect or validate"
         exception := catch: firmware.rollback
         logger_.error "firmware update: rolling back failed" --tags={"error": exception}
-        scheduler_.transition --runlevel=Job.RUNLEVEL-STOP
-      if safe-mode_:
+        scheduler_.reboot
+      if safe-mode_ and not scheduler_.is-rebooting:
         // Reboot to get out of safe mode again after failing to synchronize.
         logger_.info "safe mode: synchronization failed; rebooting"
-        scheduler_.transition --runlevel=Job.RUNLEVEL-STOP
+        scheduler_.reboot
 
   /**
   Tries to connect to the network and run the synchronization.
@@ -478,17 +517,22 @@ class SynchronizeJob extends TaskJob:
     try:
       goal/Goal? := null
       while true:
-        with-timeout TIMEOUT-SYNCHRONIZE-STEP:
+        if goal and goal.needs-firmware-update:
+          // This step has its own timeouts.
+          handle-firmware-update_ broker-connection goal
+          // Handling the firmware update always throws an exception. We
+          // shouldn't get here.
+          unreachable
+        with-timeout step-timeout_:
           if ntp_ and ntp_.schedule-now:
             ntp_.run network logger_
             continue
           goal = synchronize-step_ broker-connection goal
           if goal:
-            assert: goal.has-pending-steps
+            assert: goal.needs-firmware-update or goal.has-pending-steps
             continue
-          // We are now synchronized. We cannot get here in safe mode, because
-          // we reboot just after synchronizing in that case.
-          assert: not safe-mode_
+          // We are now synchronized. In safe mode we have just requested a reboot.
+          if safe-mode_: return true
           if device_.max-offline and control-level-online_ == 0: return true
     finally:
       with-timeout TIMEOUT-BROKER-CLOSE: broker-connection.close
@@ -553,7 +597,7 @@ class SynchronizeJob extends TaskJob:
     // We only handle pending steps when we're done handling the other
     // updates. This means that we prioritize firmware updates and
     // state changes over dealing with any pending steps.
-    if goal.has-pending-steps: return goal
+    if goal.needs-firmware-update or goal.has-pending-steps: return goal
 
     // We have successfully finished processing the new goal state
     // and any pending steps. Inform the broker.
@@ -610,18 +654,19 @@ class SynchronizeJob extends TaskJob:
 
     // Keep track of the last time we succesfully synchronized.
     device_.synchronized-last-us-update Time.monotonic-us
-    watchdog_.feed
+    // Without a watchdog the device still works. See the constructor.
+    if watchdog_: watchdog_.feed
 
     // Go back to being connected to the broker. Having just
     // synchronized gives us confidence to run more jobs, so let
     // the scheduler know that we're in a good state. If we are
     // in safe-mode, now is a great time to reboot out of that.
     transition-to_ STATE-CONNECTED-TO-BROKER
-    runlevel := Job.RUNLEVEL-NORMAL
     if safe-mode_:
       logger_.info "safe mode: synchronization succeeded; rebooting"
-      runlevel = Job.RUNLEVEL-STOP
-    scheduler_.transition --runlevel=runlevel
+      scheduler_.reboot
+    else:
+      scheduler_.transition --runlevel=Job.RUNLEVEL-NORMAL
 
   transition-to-disconnected_ --error/Object? -> none:
     previous := state_
@@ -666,24 +711,28 @@ class SynchronizeJob extends TaskJob:
     device_.recovery-last-us-update now
     return broker
 
-  query-recovery-url --network/net.Client --url/string -> BrokerService?:
+  query-recovery-url -> BrokerService?
+      --network/net.Client
+      --url/string
+      --timeout/Duration=TIMEOUT-RECOVERY-QUERY:
     exception := catch:
-      client := http.Client network
-      try:
-        response := client.get --uri=url
-        status := response.status-code
-        if status != http.STATUS-OK:
-          logger_.warn "recovery query failed" --tags={"url": url, "status": status}
-          return null
-        config := ServerConfig.from-json "broker" (json.decode-stream response.body)
-            --der-deserializer=: unreachable
-        broker-host := config is ServerConfigHttp
-            ? (config as ServerConfigHttp).host
-            : null
-        logger_.info "recovery query succeeded" --tags={"url": url, "broker": broker-host}
-        return BrokerService logger_ config
-      finally:
-        client.close
+      with-timeout timeout:
+        client := http.Client network
+        try:
+          response := client.get --uri=url
+          status := response.status-code
+          if status != http.STATUS-OK:
+            logger_.warn "recovery query failed" --tags={"url": url, "status": status}
+            return null
+          config := ServerConfig.from-json "broker" (json.decode-stream response.body)
+              --der-deserializer=: unreachable
+          broker-host := config is ServerConfigHttp
+              ? (config as ServerConfigHttp).host
+              : null
+          logger_.info "recovery query succeeded" --tags={"url": url, "broker": broker-host}
+          return BrokerService logger_ config
+        finally:
+          client.close
     logger_.warn "recovery query failed" --tags={"url": url, "error": exception}
     return null
 
@@ -769,10 +818,10 @@ class SynchronizeJob extends TaskJob:
       transition-to_ STATE-PROCESSING-FIRMWARE
       logger_.info "firmware update" --tags={"from": firmware-from, "to": firmware-to}
       report-state-if-changed broker-connection --goal-state=new-goal-state
-      handle-firmware-update_ broker-connection firmware-to
-      // Handling the firmware update always throws an exception. We
-      // shouldn't get here.
-      unreachable
+      // The update isn't done here, because it can take longer than a
+      // step is allowed to.
+      goal.needs-firmware-update = true
+      return
 
     if device_.firmware-state["firmware"] != firmware-to:
       assert: firmware-from == firmware-to
@@ -887,7 +936,8 @@ class SynchronizeJob extends TaskJob:
     device_.state-set-max-offline max-offline
     status-limit-us_ = compute-status-limit-us_ max-offline
 
-  handle-firmware-update_ broker-connection/BrokerConnection new/string -> none:
+  handle-firmware-update_ broker-connection/BrokerConnection goal/Goal -> none:
+    new/string := goal.goal-state["firmware"]
     storage_.ram-store RAM-FIRMWARE-IS-CLEAN-KEY null  // Not necessarily clean anymore.
     if is-firmware-validation-pending_: throw "firmware update: cannot update unvalidated"
     runlevel := scheduler_.runlevel
@@ -897,11 +947,16 @@ class SynchronizeJob extends TaskJob:
       // using critical mode for firmware updates, but if we were to
       // change this, we shouldn't increase the runlevel here.
       scheduler_.transition --runlevel=Job.RUNLEVEL-CRITICAL
-      firmware-update logger_ broker-connection --device=device_ --new=new
+      firmware-update logger_ broker-connection
+          --device=device_
+          --new=new
+          --response-timeout=firmware-response-timeout_
+          --block-timeout=firmware-block-timeout_
+          --total-timeout=firmware-total-timeout_
       is-firmware-upgrade-pending_ = true
       transition-to_ STATE-CONNECTED-TO-BROKER
       device_.state-firmware-update new
-      report-state-if-changed broker-connection
+      with-timeout step-timeout_: report-state-if-changed broker-connection
       logger_.info "firmware update: rebooting to apply update"
       // We throw an exception to complete the firmware upgrade, because
       // we really want to tear down the broker connection and network
