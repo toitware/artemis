@@ -64,6 +64,14 @@ class PodBroker:
 Manages devices that have an Artemis service running on them.
 */
 class Broker:
+  /**
+  The maximum number of rows we request at once.
+
+  Supabase brokers return at most 1000 rows by default. They silently drop
+    all further rows.
+  */
+  static MAX-ROWS_ ::= 1000
+
   fleet-id/Uuid
   organization-id/Uuid
   server-config/ServerConfig
@@ -486,7 +494,20 @@ class Broker:
   Returns a map from id to $DeviceDetailed.
   */
   get-devices --device-ids/List -> Map:
-    return broker-connection_.get-devices --device-ids=device-ids
+    return in-batches_ device-ids MAX-ROWS_: | batch/List |
+      broker-connection_.get-devices --device-ids=batch
+
+  /**
+  Calls the $block with at most $batch-size of the $device-ids at a time.
+
+  The $block must return a map. Returns the union of these maps.
+  */
+  in-batches_ device-ids/List batch-size/int [block] -> Map:
+    result := {:}
+    List.chunk-up 0 device-ids.size batch-size: | from to |
+      batch/Map := block.call device-ids[from..to]
+      batch.do: | key value | result[key] = value
+    return result
 
   update --device-id/Uuid --pod/Pod --base-firmwares/List=[]:
     update-bulk_ --devices=[device-for --id=device-id] --pods=[pod] --base-firmwares=base-firmwares
@@ -652,7 +673,7 @@ class Broker:
     return goal
 
   get-goal-request-events --device-ids/List --limit/int -> Map:
-    return broker-connection_.get-events
+    return get-events
         --device-ids=device-ids
         --limit=limit
         --types=["get-goal"]
@@ -663,9 +684,10 @@ class Broker:
   Returns a map from device-id to $Event.
   */
   get-last-events --device-ids/List -> Map:
-    result := broker-connection_.get-events
+    result := get-events
         --device-ids=device-ids
         --limit=1
+        --types=null
     result.map --in-place: | _ events/List | events[0]
     return result
 
@@ -676,10 +698,11 @@ class Broker:
   Returns a map from device-id to List of $Event.
   */
   get-events --device-ids/List --limit/int --types/List? -> Map:
-    return broker-connection_.get-events
-        --device-ids=device-ids
-        --limit=limit
-        --types=types
+    return in-batches_ device-ids (max 1 (MAX-ROWS_ / limit)): | batch/List |
+      broker-connection_.get-events
+          --device-ids=batch
+          --limit=limit
+          --types=types
 
   /**
   Fetches the pod information for the given $pod-ids.
