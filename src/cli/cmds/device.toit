@@ -467,6 +467,7 @@ extract-device fleet-device/DeviceFleet
       sdk.extract-image
           --output-path=output
           --envelope-path=pod.envelope-path
+          --partition-table-path=pod.partition-table-path
           --config-path=device-specific-path
           --partitions=partitions
       ui.emit --info "Wrote binary image to '$output'."

@@ -610,9 +610,17 @@ class FleetWithDevices extends Fleet:
     // directory and not just a ref file.
     return fleet-root-or-ref_
 
-  write-devices_ -> none:
-    file := DevicesFile "$fleet-root-or-ref_/$DEVICES-FILE_" devices_
-    file.write
+  /**
+  Adds the given $device to this fleet and to the devices file.
+
+  Reads the file again, as another command might have changed it since this
+    fleet was loaded. Creating devices can take a long time.
+  */
+  add-device_ device/DeviceFleet -> none:
+    devices-file := load-devices-file root --cli=cli_
+    devices-file.devices.add device
+    devices-file.write
+    devices_.add device
 
   /**
   Builds an alias map.
@@ -670,7 +678,6 @@ class FleetWithDevices extends Fleet:
     if not has-group group:
       cli_.ui.abort "Group '$group' not found."
 
-    old-size := devices_.size
     new-file := "$output-directory/$(id).identity"
 
     provision --device-id=id --out-path=new-file
@@ -680,8 +687,7 @@ class FleetWithDevices extends Fleet:
         --group=group
         --aliases=aliases
         --name=name
-    devices_.add device
-    write-devices_
+    add-device_ device
 
     return new-file
 
@@ -705,6 +711,9 @@ class FleetWithDevices extends Fleet:
           --organization-id=organization-id
           --tmp-directory=artemis.tmp-directory
           --cli=cli_
+      // Devices that were added after the migration started are only known
+      // to the new broker.
+      if (old-broker.get-devices --device-ids=[device-id]).is-empty: continue.do
       old-broker.update --device-id=device-id --pod=pod
 
   /**
@@ -725,14 +734,17 @@ class FleetWithDevices extends Fleet:
         ui.abort "Device $fleet-device.id is unknown to the broker."
 
     pods-per-group := {:}  // From group-name to Pod.
-    pods := fleet-devices.map: | fleet-device/DeviceFleet |
+    pods := {:}  // From device-id to Pod.
+    fleet-devices.do: | fleet-device/DeviceFleet |
       group-name := fleet-device.group
-      pods-per-group.get group-name --init=: download (pod-reference-for-group group-name)
+      pods[fleet-device.id] = pods-per-group.get group-name --init=:
+        download (pod-reference-for-group group-name)
 
     is-migrating := not fleet-file_.migrating-from.is-empty
+    // Brokers may return the devices in a different order.
     broker.roll-out
         --devices=detailed-devices.values
-        --pods=pods
+        --pods=(detailed-devices.keys.map: pods[it])
         --diff-bases=diff-bases
         --warn-only-trivial=not is-migrating
 
@@ -752,8 +764,12 @@ class FleetWithDevices extends Fleet:
       // We could filter out devices that were already known in the new broker, but
       // it's easier and more robust to update all devices.
       // This also makes it possible to move forward and backward between two brokers.
+      // Devices that were added after the migration started are missing here.
       detailed-devices = old-broker.get-devices --device-ids=device-ids
-      old-broker.roll-out --devices=detailed-devices.values --pods=pods --diff-bases=diff-bases
+      old-broker.roll-out
+          --devices=detailed-devices.values
+          --pods=(detailed-devices.keys.map: pods[it])
+          --diff-bases=diff-bases
       ui.emit --info "Successfully rolled out to '$server-name' broker (migration in progress)."
 
   pod-reference-for-group name/string -> PodReference:
@@ -765,8 +781,7 @@ class FleetWithDevices extends Fleet:
 
   add-device --device-id/Uuid --name/string? --group/string --aliases/List?:
     if aliases and aliases.is-empty: aliases = null
-    devices_.add (DeviceFleet --id=device-id --group=group --name=name --aliases=aliases)
-    write-devices_
+    add-device_ (DeviceFleet --id=device-id --group=group --name=name --aliases=aliases)
 
   static build-status_ device/DeviceDetailed get-state-events/List? last-event/Event? -> Status_:
     CHECKIN-VERIFICATIONS ::= 5
