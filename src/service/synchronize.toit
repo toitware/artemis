@@ -146,6 +146,10 @@ class SynchronizeJob extends TaskJob:
   // want to waste too much time waiting for it.
   static TIMEOUT-CHECK-IN ::= Duration --s=20
 
+  // A recovery server that accepts connections, but never
+  // answers, must not keep us from trying the broker.
+  static TIMEOUT-RECOVERY-QUERY ::= Duration --m=1
+
   // The watchdog creation should always work, but just in
   // case we have a timeout for it.
   static TIMEOUT-WATCHDOG-CREATION-MS ::= 1_000
@@ -359,8 +363,10 @@ class SynchronizeJob extends TaskJob:
         // really prefer running containers marked critical.
         if status == STATUS-RED and (random 100) < 15:
           runlevel = Job.RUNLEVEL-CRITICAL
+    if runlevel == Job.RUNLEVEL-STOP:
+      scheduler_.reboot
+      return
     scheduler_.transition --runlevel=runlevel
-    assert: runlevel != Job.RUNLEVEL-STOP  // Stop does not return.
 
     try:
       // If we haven't already installed the common certificates,
@@ -391,11 +397,11 @@ class SynchronizeJob extends TaskJob:
         logger_.error "firmware update: rejected after failing to connect or validate"
         exception := catch: firmware.rollback
         logger_.error "firmware update: rolling back failed" --tags={"error": exception}
-        scheduler_.transition --runlevel=Job.RUNLEVEL-STOP
-      if safe-mode_:
+        scheduler_.reboot
+      if safe-mode_ and not scheduler_.is-rebooting:
         // Reboot to get out of safe mode again after failing to synchronize.
         logger_.info "safe mode: synchronization failed; rebooting"
-        scheduler_.transition --runlevel=Job.RUNLEVEL-STOP
+        scheduler_.reboot
 
   /**
   Tries to connect to the network and run the synchronization.
@@ -469,9 +475,8 @@ class SynchronizeJob extends TaskJob:
           if goal:
             assert: goal.has-pending-steps
             continue
-          // We are now synchronized. We cannot get here in safe mode, because
-          // we reboot just after synchronizing in that case.
-          assert: not safe-mode_
+          // We are now synchronized. In safe mode we have just requested a reboot.
+          if safe-mode_: return true
           if device_.max-offline and control-level-online_ == 0: return true
     finally:
       with-timeout TIMEOUT-BROKER-CLOSE: broker-connection.close
@@ -601,11 +606,11 @@ class SynchronizeJob extends TaskJob:
     // the scheduler know that we're in a good state. If we are
     // in safe-mode, now is a great time to reboot out of that.
     transition-to_ STATE-CONNECTED-TO-BROKER
-    runlevel := Job.RUNLEVEL-NORMAL
     if safe-mode_:
       logger_.info "safe mode: synchronization succeeded; rebooting"
-      runlevel = Job.RUNLEVEL-STOP
-    scheduler_.transition --runlevel=runlevel
+      scheduler_.reboot
+    else:
+      scheduler_.transition --runlevel=Job.RUNLEVEL-NORMAL
 
   transition-to-disconnected_ --error/Object? -> none:
     previous := state_
@@ -650,24 +655,28 @@ class SynchronizeJob extends TaskJob:
     device_.recovery-last-us-update now
     return broker
 
-  query-recovery-url --network/net.Client --url/string -> BrokerService?:
+  query-recovery-url -> BrokerService?
+      --network/net.Client
+      --url/string
+      --timeout/Duration=TIMEOUT-RECOVERY-QUERY:
     exception := catch:
-      client := http.Client network
-      try:
-        response := client.get --uri=url
-        status := response.status-code
-        if status != http.STATUS-OK:
-          logger_.warn "recovery query failed" --tags={"url": url, "status": status}
-          return null
-        config := ServerConfig.from-json "broker" (json.decode-stream response.body)
-            --der-deserializer=: unreachable
-        broker-host := config is ServerConfigHttp
-            ? (config as ServerConfigHttp).host
-            : null
-        logger_.info "recovery query succeeded" --tags={"url": url, "broker": broker-host}
-        return BrokerService logger_ config
-      finally:
-        client.close
+      with-timeout timeout:
+        client := http.Client network
+        try:
+          response := client.get --uri=url
+          status := response.status-code
+          if status != http.STATUS-OK:
+            logger_.warn "recovery query failed" --tags={"url": url, "status": status}
+            return null
+          config := ServerConfig.from-json "broker" (json.decode-stream response.body)
+              --der-deserializer=: unreachable
+          broker-host := config is ServerConfigHttp
+              ? (config as ServerConfigHttp).host
+              : null
+          logger_.info "recovery query succeeded" --tags={"url": url, "broker": broker-host}
+          return BrokerService logger_ config
+        finally:
+          client.close
     logger_.warn "recovery query failed" --tags={"url": url, "error": exception}
     return null
 
