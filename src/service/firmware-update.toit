@@ -15,10 +15,19 @@ import ..shared.utils.patch
 /**
 Updates the firmware for the $device to match the encoded firmware
   specified by the $new string.
+
+Gives up if the broker needs more than $response-timeout to start answering a
+  request, if no data arrives for $block-timeout, or if the download takes longer
+  than $total-timeout. In these cases, the next call continues from the last
+  checkpoint.
 */
 firmware-update logger/log.Logger broker-connection/BrokerConnection -> none
     --device/Device
-    --new/string:
+    --new/string
+    --response-timeout/Duration
+    --block-timeout/Duration
+    --total-timeout/Duration:
+  deadline-us := Time.monotonic-us + total-timeout.in-us
   old-firmware := Firmware.encoded device.firmware
   new-firmware := Firmware.encoded new
   checkpoint := device.checkpoint --old=old-firmware --new=new-firmware
@@ -33,6 +42,9 @@ firmware-update logger/log.Logger broker-connection/BrokerConnection -> none
           --checkpoint=checkpoint
           --new=new-firmware
           --old=old-firmware
+          --response-timeout=response-timeout
+          --block-timeout=block-timeout
+          --deadline-us=deadline-us
       try:
         while index < new-firmware.parts.size:
           patcher.write-part broker-connection index read-offset
@@ -66,12 +78,44 @@ firmware-update logger/log.Logger broker-connection/BrokerConnection -> none
             logger.warn "firmware update: abandoned due to non-network error"
   logger.info "firmware update: 100%" --tags={"elapsed": elapsed}
 
+/**
+A reader that limits the time it waits for data.
+
+There is no limit for the time between the reads. This way, a timeout never
+  interrupts writing to the flash.
+*/
+class TimeoutReader_ extends io.Reader:
+  logger_/log.Logger
+  wrapped_/io.Reader
+  block-timeout_/Duration
+  deadline-us_/int
+
+  constructor .logger_ .wrapped_ --block-timeout/Duration --deadline-us/int:
+    block-timeout_ = block-timeout
+    deadline-us_ = deadline-us
+
+  read_ -> ByteArray?:
+    remaining-us := deadline-us_ - Time.monotonic-us
+    if remaining-us > 0:
+      catch --unwind=(: it != DEADLINE-EXCEEDED-ERROR):
+        with-timeout --us=(min remaining-us block-timeout_.in-us):
+          return wrapped_.read
+    if Time.monotonic-us < deadline-us_:
+      logger_.warn "firmware update: no data received" --tags={"timeout": block-timeout_}
+    else:
+      logger_.warn "firmware update: download took too long"
+    throw DEADLINE-EXCEEDED-ERROR
+
 class FirmwarePatcher_ implements PatchObserver:
   logger_/log.Logger
   device_/Device
   new_/Firmware
   old_/Firmware
   old-mapping_/firmware.FirmwareMapping?
+
+  response-timeout_/Duration
+  block-timeout_/Duration
+  deadline-us_/int
 
   // Bookkeeping for firmware writing.
   writer_/firmware.FirmwareWriter? := null
@@ -87,7 +131,13 @@ class FirmwarePatcher_ implements PatchObserver:
       --device/Device
       --checkpoint/Checkpoint?
       --new/Firmware
-      --old/Firmware:
+      --old/Firmware
+      --response-timeout/Duration
+      --block-timeout/Duration
+      --deadline-us/int:
+    response-timeout_ = response-timeout
+    block-timeout_ = block-timeout
+    deadline-us_ = deadline-us
     device_ = device
     old_ = old
     new_ = new
@@ -165,10 +215,14 @@ class FirmwarePatcher_ implements PatchObserver:
       // passed to 'fetch_firmware'.
       started-applying := false
       exception := catch --unwind=(: started-applying):
-        broker-connection.fetch-firmware resource-url --offset=read-offset:
-          | reader/io.Reader offset/int |
-            started-applying = true
-            apply_ reader offset old-mapping
+        broker-connection.fetch-firmware resource-url
+            --offset=read-offset
+            --response-timeout=response-timeout_: | reader/io.Reader offset/int |
+          started-applying = true
+          limited := TimeoutReader_ logger_ reader
+              --block-timeout=block-timeout_
+              --deadline-us=deadline-us_
+          apply_ limited offset old-mapping
         // If we get here, we expect that we have started applying
         // the patch. Getting here without having started applying
         // the patch indicates that fetching the firmware neither

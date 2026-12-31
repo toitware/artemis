@@ -58,14 +58,15 @@ class BrokerConnectionHttp implements BrokerConnection:
     connection_.send-request COMMAND-DOWNLOAD_ payload: | reader/Reader |
       block.call reader
 
-  fetch-firmware id/string --offset/int=0 [block] -> none:
+  fetch-firmware id/string --offset/int=0 --response-timeout/Duration?=null [block] -> none:
     payload := {
       "path": "/toit-artemis-assets/$device_.organization-id/firmware/$id",
       "offset": offset,
     }
     expected-status := offset == 0 ? null : http.STATUS-PARTIAL-CONTENT
-    connection_.send-request COMMAND-DOWNLOAD_ payload --expected-status=expected-status:
-      | reader/Reader |
+    connection_.send-request COMMAND-DOWNLOAD_ payload
+        --expected-status=expected-status
+        --response-timeout=response-timeout: | reader/Reader |
       block.call reader offset
 
   report-state state/Map -> none:
