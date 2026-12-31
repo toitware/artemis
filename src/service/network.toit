@@ -10,6 +10,7 @@ import semver
 import system
 import system.services show ServiceProvider
 import system.api.network show NetworkService NetworkServiceClient
+import system.firmware
 import system.base.network show ProxyingNetworkServiceProvider
 
 import .device
@@ -81,7 +82,9 @@ class NetworkManager extends ProxyingNetworkServiceProvider:
     connect-from-artemis := client and client.id == connect-from-client-id_
     // Try the sorted connections in order.
     connections.do: | connection/Connection |
-      if connect-from-artemis and connection.is-quarantined:
+      // If a new firmware can't connect, it is rolled back. So as long as it isn't
+      // validated, we also try the quarantined connections. They come last.
+      if connect-from-artemis and connection.is-quarantined and not firmware.is-validation-pending:
         remaining-us := connection.quarantined-until_ - Time.monotonic-us
         remaining-duration := Duration --us=remaining-us
         logger_.debug "quarantined - skipped" --tags={
